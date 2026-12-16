@@ -1,17 +1,26 @@
 import time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 from decimal import Decimal, ROUND_CEILING
 
 from .internal.async_client import AsyncClient
 from .internal.auth import DEFAULT_HEADER_KEY
 from .account.client import Client as AccountClient
+from .account.types import PositionMode
 from .funding.client import Client as FundingClient
 from .metadata.client import Client as MetadataClient
 from .order.client import Client as OrderClient
 from .quote.client import Client as QuoteClient
 from .transfer.client import Client as TransferClient
 from .unified_asset.client import Client as UnifiedAssetClient
-from .order.types import CreateOrderParams, CancelOrderParams, GetActiveOrderParams, OrderFillTransactionParams, OrderType, OrderSide
+from .order.types import (
+    CreateOrderParams,
+    CancelOrderParams,
+    GetActiveOrderParams,
+    OrderFillTransactionParams,
+    OrderType,
+    OrderSide,
+    PositionSide,
+)
 from .account.client import SetMarginModeParams
 
 
@@ -111,6 +120,7 @@ class Client:
         client_order_id: str = "",
         expire_time: int = 0,
         reduce_only: bool = False,
+        position_side: Optional[Union[PositionSide, str]] = None,
     ) -> Dict[str, Any]:
         return await self.create_order(
             CreateOrderParams(
@@ -123,6 +133,7 @@ class Client:
                 client_order_id=client_order_id,
                 expire_time=expire_time,
                 reduce_only=reduce_only,
+                position_side=position_side,
             )
         )
 
@@ -134,6 +145,7 @@ class Client:
         client_order_id: str = "",
         expire_time: int = 0,
         reduce_only: bool = False,
+        position_side: Optional[Union[PositionSide, str]] = None,
     ) -> Dict[str, Any]:
         return await self.create_order(
             CreateOrderParams(
@@ -145,6 +157,7 @@ class Client:
                 client_order_id=client_order_id,
                 expire_time=expire_time,
                 reduce_only=reduce_only,
+                position_side=position_side,
             )
         )
 
@@ -184,11 +197,28 @@ class Client:
             raise ValueError("failed to get metadata")
         return await self.account.set_margin_mode(params, metadata.get("data", {}))
 
+    async def get_position_mode(self) -> Dict[str, Any]:
+        return await self.account.get_position_mode()
+
+    async def set_position_mode(
+        self, position_mode: Union[PositionMode, str]
+    ) -> Dict[str, Any]:
+        return await self.account.set_position_mode(position_mode)
+
     async def get_24_hour_quote(self, contract_id: str) -> Dict[str, Any]:
         return await self.quote.get_24_hour_quote(contract_id)
 
-    async def get_max_order_size(self, contract_id: str, price: Decimal) -> Dict[str, Any]:
-        return await self.order.get_max_order_size(contract_id, float(price))
+    async def get_max_order_size(
+        self,
+        contract_id: str,
+        price: Decimal,
+        position_side: Optional[Union[PositionSide, str]] = None,
+    ) -> Dict[str, Any]:
+        if position_side is None:
+            return await self.order.get_max_order_size(contract_id, float(price))
+        return await self.order.get_max_order_size(
+            contract_id, float(price), position_side=position_side
+        )
 
     async def _get_market_order_price(self, contract_id: str, side: OrderSide) -> Optional[str]:
         metadata = await self.get_metadata()

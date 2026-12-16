@@ -45,6 +45,47 @@ class TriggerPriceType(str, Enum):
     INDEX_PRICE = "INDEX_PRICE"
 
 
+class PositionSide(str, Enum):
+    BOTH = "BOTH"
+    LONG = "LONG"
+    SHORT = "SHORT"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class FillType(str, Enum):
+    NORMAL = "NORMAL"
+    LIQUIDATE_HEDGE = "LIQUIDATE_HEDGE"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def _coerce_optional_position_side(
+    value: Optional[Union[PositionSide, str]],
+) -> Optional[PositionSide]:
+    if value is None or value == "":
+        return None
+    return _coerce_enum(value, PositionSide, "position side")
+
+
+def _coerce_position_side_list(
+    values: Optional[List[Union[PositionSide, str]]],
+) -> List[PositionSide]:
+    if not values:
+        return []
+    return [_coerce_enum(value, PositionSide, "position side") for value in values]
+
+
+def _serialize_position_side_list(
+    values: Optional[List[Union[PositionSide, str]]],
+) -> List[str]:
+    if not values:
+        return []
+    return [_coerce_enum(value, PositionSide, "position side").value for value in values]
+
+
 class OpenTpSlParams:
     def __init__(
         self,
@@ -104,6 +145,7 @@ class CreateOrderParams:
         open_sl: Optional[Any] = None,
         extra_type: str = "",
         extra_data_json: str = "",
+        position_side: Optional[Union[PositionSide, str]] = None,
     ):
         self.contract_id = contract_id
         self.price = price
@@ -148,6 +190,7 @@ class CreateOrderParams:
         self.open_sl = open_sl
         self.extra_type = extra_type
         self.extra_data_json = extra_data_json
+        self.position_side = _coerce_optional_position_side(position_side)
 
 
 class CancelOrderParams:
@@ -156,10 +199,14 @@ class CancelOrderParams:
         order_id: str = "",
         client_order_id: str = "",
         contract_id: str = "",
+        filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None,
     ):
         self.order_id = order_id
         self.client_order_id = client_order_id
         self.contract_id = contract_id
+        self.filter_position_side_list = _coerce_position_side_list(
+            filter_position_side_list
+        )
 
 
 class GetActiveOrderParams:
@@ -176,6 +223,7 @@ class GetActiveOrderParams:
         filter_is_position_tpsl: Optional[bool] = None,
         filter_start_created_time_inclusive: int = 0,
         filter_end_created_time_exclusive: int = 0,
+        filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None,
     ):
         self.size = size
         self.offset_data = offset_data
@@ -188,6 +236,9 @@ class GetActiveOrderParams:
         self.filter_is_position_tpsl = filter_is_position_tpsl
         self.filter_start_created_time_inclusive = filter_start_created_time_inclusive
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
+        self.filter_position_side_list = _coerce_position_side_list(
+            filter_position_side_list
+        )
 
 
 class OrderFillTransactionParams:
@@ -203,6 +254,7 @@ class OrderFillTransactionParams:
         filter_is_position_tpsl: Optional[bool] = None,
         filter_start_created_time_inclusive: int = 0,
         filter_end_created_time_exclusive: int = 0,
+        filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None,
     ):
         self.size = size
         self.offset_data = offset_data
@@ -214,6 +266,9 @@ class OrderFillTransactionParams:
         self.filter_is_position_tpsl = filter_is_position_tpsl
         self.filter_start_created_time_inclusive = filter_start_created_time_inclusive
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
+        self.filter_position_side_list = _coerce_position_side_list(
+            filter_position_side_list
+        )
 
 
 class GetHistoryOrderPageParams:
@@ -231,6 +286,7 @@ class GetHistoryOrderPageParams:
         filter_start_created_time_inclusive: str = "",
         filter_end_created_time_exclusive: str = "",
         filter_order_id_list: List[str] = None,
+        filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None,
     ):
         self.size = size
         self.offset_data = offset_data
@@ -244,3 +300,6 @@ class GetHistoryOrderPageParams:
         self.filter_start_created_time_inclusive = filter_start_created_time_inclusive
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
         self.filter_order_id_list = filter_order_id_list or []
+        self.filter_position_side_list = _coerce_position_side_list(
+            filter_position_side_list
+        )
