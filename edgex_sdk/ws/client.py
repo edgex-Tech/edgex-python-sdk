@@ -163,6 +163,7 @@ class Client:
             "collateralTransaction",
             "position",
             "positionTransaction",
+            "positionTermList",
             "deposit",
             "withdraw",
             "transferIn",

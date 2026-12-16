@@ -10,6 +10,8 @@ from .order.types import (
     OrderSide,
     TimeInForce,
     TriggerPriceType,
+    PositionSide,
+    FillType,
 )
 from .transfer.client import (
     CreateTransferOutParams,
@@ -27,6 +29,7 @@ from .unified_asset.client import (
     resolve_withdraw_profile,
 )
 from .cctp.client import CCTPBridgeClient
+from .account.types import PositionMode
 from .account.client import (
     GetPositionTransactionPageParams,
     GetCollateralTransactionPageParams,
@@ -66,6 +69,9 @@ __all__ = [
     "OrderSide",
     "TimeInForce",
     "TriggerPriceType",
+    "PositionMode",
+    "PositionSide",
+    "FillType",
     "CreateTransferOutParams",
     "TransferReason",
     "GetTransferOutByIdParams",

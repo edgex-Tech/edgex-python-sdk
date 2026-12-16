@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import time
+from enum import Enum
 from typing import Dict, Any, Optional, Union, List
 
 API_VERSION_V1 = "v1"
@@ -87,9 +88,11 @@ def rewrite_path_to_v2(path: str) -> str:
     return path
 
 
-def get_value(data: Union[Dict[str, Any], List[Any], str, int, float, bool, None]) -> str:
+def get_value(data: Union[Dict[str, Any], List[Any], Enum, str, int, float, bool, None]) -> str:
     if data is None:
         return ""
+    if isinstance(data, Enum):
+        return str(data.value)
     if isinstance(data, str):
         return data
     if isinstance(data, bool):
