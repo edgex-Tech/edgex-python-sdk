@@ -183,7 +183,8 @@ The SDK currently supports the following API modules:
   - Get exchange metadata (trading pairs, contracts, etc.)
 
 - **Order API**: Comprehensive order management
-  - Create and cancel orders
+  - Create, amend, chase, and cancel orders
+  - Query order amendment records by client request ID
   - Get active orders
   - Get order fill transactions
   - Calculate maximum order sizes
@@ -255,7 +256,7 @@ asyncio.run(main())
 
 The v2 SDK uses different keys for different signing flows:
 
-- `trading private key`: EIP-712 signing for order placement and `setMarginMode`
+- `trading private key`: EIP-712 signing for order placement, order amendment and chase, and `setMarginMode`
 - `wallet private key`: unified-asset withdrawal / transfer signing
 
 Unified-asset withdrawals sign the EIP-712 payload returned by `getEIP712Data` and submit a `0x`-prefixed signature. There is no StarkEx signing adapter in the v2 path.
@@ -463,6 +464,59 @@ cancel_params = CancelOrderParams(
 cancel_result = await client.cancel_order(cancel_params)
 print(f"Order cancelled: {cancel_result}")
 ```
+
+### Amend and Chase Orders
+
+Active orders can be amended in place (`amend_limit_order` / `amend_order`) or chased to the current best quote (`chase_order`) in a single line. The SDK automatically handles EIP-712 `AmendOrderParams` signing, caches each order's `contract_id`, `side`, `price`, `size`, and `orderHash` locally (falling back to `getOrderById` on cache miss), and can fetch live top-of-book depth to compute a tick-aligned protection bound automatically.
+
+```python
+from edgex_sdk import CancelOrderParams, ChaseOrderParams, OrderSide
+
+contract_id = "10000002"  # ETHUSDT
+
+# 1. Place a resting limit order
+order = await client.create_limit_order(
+    contract_id=contract_id,
+    size="0.10",
+    price="2000.00",
+    side=OrderSide.BUY,
+)
+order_id = order["data"]["orderId"]
+
+# 2. Amend only price (SDK reuses cached contract_id, size, and orderHash automatically)
+amend_res = await client.amend_limit_order(order_id, price="2010.00")
+print(f"Amend result: {amend_res}")
+
+# 3. Amend only size (SDK reuses the updated price "2010.00" automatically)
+size_res = await client.amend_limit_order(order_id, size="0.15")
+print(f"Size amend result: {size_res}")
+
+# 4. Chase the order to the current best bid in one line
+chase_res = await client.chase_order(order_id)
+print(f"Chase result: {chase_res}")
+
+# Latency-sensitive single-RTT alternative (zero extra lookups):
+# chase_res = await client.chase_order(
+#     ChaseOrderParams(
+#         contract_id=contract_id,
+#         order_id=order_id,
+#         l2_price_bound="2500.00",
+#     )
+# )
+
+# 5. Query amendment / chase records using the server-returned clientRequestId values
+amendments = await client.get_order_amendment_by_client_order_id([
+    amend_res["data"]["clientRequestId"],
+    size_res["data"]["clientRequestId"],
+    chase_res["data"]["clientRequestId"],
+])
+print(f"Amendment records: {amendments}")
+
+# 6. Cancel when done
+await client.cancel_order(CancelOrderParams(order_id=order_id))
+```
+
+See [examples/amend_and_chase_order.py](examples/amend_and_chase_order.py) for a complete runnable script.
 
 ### Contract IDs
 

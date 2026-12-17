@@ -2,7 +2,8 @@ import json
 from typing import Dict, Any, List, Tuple
 
 from eth_account import Account
-from eth_account.messages import encode_typed_data
+from eth_account.messages import _hash_eip191_message, encode_typed_data
+from eth_utils import keccak
 
 
 def derive_address_from_private_key(private_key_hex: str) -> str:
@@ -158,3 +159,59 @@ SET_MARGIN_MODE_PARAMS_TYPE = [
     {"name": "nonce", "type": "uint256"},
     {"name": "signer", "type": "address"},
 ]
+
+AMEND_ORDER_PARAMS_TYPE = [
+    {"name": "accountId", "type": "uint64"},
+    {"name": "orderId", "type": "uint64"},
+    {"name": "orderHash", "type": "bytes32"},
+    {"name": "clientRequestIdHash", "type": "bytes32"},
+    {"name": "operation", "type": "uint8"},
+    {"name": "price", "type": "int256"},
+    {"name": "size", "type": "int256"},
+    {"name": "triggerPrice", "type": "int256"},
+    {"name": "triggerPriceType", "type": "uint8"},
+    {"name": "nonce", "type": "uint256"},
+    {"name": "expirationTimestamp", "type": "uint256"},
+    {"name": "signer", "type": "address"},
+]
+
+AMEND_ORDER_PARAMS_V1_TYPE = [
+    {"name": "accountId", "type": "uint64"},
+    {"name": "orderId", "type": "uint64"},
+    {"name": "clientRequestIdHash", "type": "bytes32"},
+    {"name": "operation", "type": "uint8"},
+    {"name": "price", "type": "int256"},
+    {"name": "size", "type": "int256"},
+    {"name": "triggerPrice", "type": "int256"},
+    {"name": "triggerPriceType", "type": "uint8"},
+    {"name": "nonce", "type": "uint256"},
+    {"name": "expirationTimestamp", "type": "uint256"},
+    {"name": "signer", "type": "address"},
+]
+
+
+def keccak256_bytes(data: bytes) -> bytes:
+    """Return the raw 32-byte Keccak-256 digest of ``data``."""
+    return bytes(keccak(data))
+
+
+def parse_bytes32(hex_value: str) -> bytes:
+    """Validate and decode a 32-byte hex string (with or without ``0x`` prefix)."""
+    cleaned = (hex_value or "").strip()
+    if cleaned.lower().startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64:
+        raise ValueError("bytes32 value must be 64 hex characters")
+    return bytes.fromhex(cleaned)
+
+
+def hash_typed_data(typed_data: Dict[str, Any]) -> str:
+    """Compute the EIP-712 signing digest as a ``0x``-prefixed 32-byte hex string."""
+    full_message = {
+        "types": typed_data.get("types", {}),
+        "primaryType": typed_data.get("primaryType", ""),
+        "domain": typed_data.get("domain", {}),
+        "message": typed_data.get("message", {}),
+    }
+    signable = encode_typed_data(full_message=full_message)
+    return "0x" + _hash_eip191_message(signable).hex()

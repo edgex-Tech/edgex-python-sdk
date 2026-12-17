@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Union
 from decimal import Decimal, ROUND_CEILING
 
 from .internal.async_client import AsyncClient
@@ -8,10 +8,19 @@ from .account.client import Client as AccountClient
 from .funding.client import Client as FundingClient
 from .metadata.client import Client as MetadataClient
 from .order.client import Client as OrderClient
-from .quote.client import Client as QuoteClient
+from .quote.client import Client as QuoteClient, GetOrderBookDepthParams
 from .transfer.client import Client as TransferClient
 from .unified_asset.client import Client as UnifiedAssetClient
-from .order.types import CreateOrderParams, CancelOrderParams, GetActiveOrderParams, OrderFillTransactionParams, OrderType, OrderSide
+from .order.types import (
+    AmendOrderParams,
+    ChaseOrderParams,
+    CreateOrderParams,
+    CancelOrderParams,
+    GetActiveOrderParams,
+    OrderFillTransactionParams,
+    OrderType,
+    OrderSide,
+)
 from .account.client import SetMarginModeParams
 
 
@@ -165,6 +174,268 @@ class Client:
 
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
         return await self.order.cancel_order(params)
+
+    async def _ensure_order_context(
+        self,
+        order_id: str,
+        *,
+        need_contract: bool = False,
+        need_side: bool = False,
+        need_price: bool = False,
+        need_size: bool = False,
+    ) -> Dict[str, str]:
+        """Return cached order fields, fetching ``getOrderById`` once only if required fields are missing."""
+        cached = self.order.get_cached_order(order_id) if hasattr(self.order, "get_cached_order") else {}
+
+        def _missing(state: Dict[str, str]) -> bool:
+            if need_contract and not state.get("contract_id"):
+                return True
+            if need_side and not state.get("side"):
+                return True
+            # Only fetch price/size if the order is unknown or known to be a LIMIT order.
+            order_type = state.get("order_type", "")
+            if order_type in ("", OrderType.LIMIT.value):
+                if need_price and not state.get("price"):
+                    return True
+                if need_size and not state.get("size"):
+                    return True
+            return False
+
+        if _missing(cached) and hasattr(self.order, "get_orders_by_id"):
+            await self.order.get_orders_by_id([str(order_id)])
+            cached = self.order.get_cached_order(order_id) if hasattr(self.order, "get_cached_order") else {}
+        return cached
+
+    async def _get_best_quote_price(self, contract_id: str, side: Union[OrderSide, str]) -> str:
+        """Fetch top-of-book depth and return best bid (BUY) or best ask (SELL)."""
+        side_val = side.value if hasattr(side, "value") else str(side).upper().strip()
+        depth = await self.quote.get_order_book_depth(
+            GetOrderBookDepthParams(contract_id=contract_id, limit=15)
+        )
+        entries = depth.get("data", []) if isinstance(depth, dict) else []
+        if not entries:
+            raise ValueError(f"failed to fetch order book depth for contract {contract_id}")
+        book = entries[0]
+        if side_val == OrderSide.BUY.value:
+            levels = book.get("bids") or []
+            if not levels or not levels[0].get("price"):
+                raise ValueError(f"no best bid available in order book depth for contract {contract_id}")
+            return str(levels[0]["price"])
+        if side_val == OrderSide.SELL.value:
+            levels = book.get("asks") or []
+            if not levels or not levels[0].get("price"):
+                raise ValueError(f"no best ask available in order book depth for contract {contract_id}")
+            return str(levels[0]["price"])
+        raise ValueError(f"invalid order side: {side}")
+
+    async def amend_order(self, params: AmendOrderParams) -> Dict[str, Any]:
+        """Amend an active order's price, size, or trigger parameters.
+
+        Automatically loads cached exchange metadata, resolves omitted
+        ``contract_id`` and ``l2_order_hash`` (and omitted ``price`` or ``size``
+        for resting ``LIMIT`` orders) from the local order cache — falling back
+        to a single ``getOrderById`` lookup only on cache miss — signs the
+        EIP-712 ``AmendOrderParams`` payload with the trading key, and submits
+        the request.
+
+        Args:
+            params: Order amendment parameters.
+
+        Returns:
+            API response containing the ``OrderAmendment`` record.
+        """
+        is_conditional = bool(params.trigger_price or params.trigger_price_type)
+        need_contract = not (params.contract_id or "").strip()
+        need_price = not is_conditional and not (params.price or "").strip()
+        need_size = not is_conditional and not (params.size or "").strip()
+
+        resolved = params
+        if need_contract or need_price or need_size:
+            cached = await self._ensure_order_context(
+                params.order_id,
+                need_contract=need_contract,
+                need_price=need_price,
+                need_size=need_size,
+            )
+            contract_id = (params.contract_id or "").strip() or cached.get("contract_id", "")
+            price = (params.price or "").strip()
+            size = (params.size or "").strip()
+            if not is_conditional and cached.get("order_type") == OrderType.LIMIT.value:
+                if not price:
+                    price = cached.get("price", "")
+                if not size:
+                    size = cached.get("size", "")
+            resolved = AmendOrderParams(
+                contract_id=contract_id,
+                order_id=params.order_id,
+                size=size,
+                price=price,
+                trigger_price=params.trigger_price,
+                trigger_price_type=params.trigger_price_type,
+                client_request_id=params.client_request_id,
+                l2_expire_time=params.l2_expire_time,
+                l2_order_hash=params.l2_order_hash,
+            )
+
+        metadata = await self.get_metadata()
+        if not metadata:
+            raise ValueError("failed to get metadata")
+        return await self.order.amend_order(resolved, metadata.get("data", {}))
+
+    async def amend_limit_order(
+        self,
+        order_id: str,
+        price: str = "",
+        size: str = "",
+        contract_id: str = "",
+        client_request_id: str = "",
+        l2_expire_time: int = 0,
+        l2_order_hash: str = "",
+    ) -> Dict[str, Any]:
+        """Convenience wrapper to amend a resting limit order's price and/or size.
+
+        You may pass only ``price`` (keeping the current size), only ``size``
+        (keeping the current price), or both. ``contract_id`` and
+        ``l2_order_hash`` are resolved automatically from the SDK cache (or a
+        single ``getOrderById`` lookup on cache miss).
+
+        Args:
+            order_id: Exchange order ID to amend.
+            price: Optional new target limit price aligned to the contract tick size.
+            size: Optional new target total order size (must exceed filled size).
+            contract_id: Optional numeric contract ID; auto-resolved if empty.
+            client_request_id: Optional idempotency key; auto-generated if empty.
+            l2_expire_time: Optional signature expiration timestamp in ms.
+            l2_order_hash: Optional 32-byte hex order hash; auto-filled when omitted.
+
+        Returns:
+            API response containing the ``OrderAmendment`` record.
+        """
+        if not (price or "").strip() and not (size or "").strip():
+            raise ValueError("at least one of price or size must be provided")
+        return await self.amend_order(
+            AmendOrderParams(
+                contract_id=contract_id,
+                order_id=order_id,
+                price=price,
+                size=size,
+                client_request_id=client_request_id,
+                l2_expire_time=l2_expire_time,
+                l2_order_hash=l2_order_hash,
+            )
+        )
+
+    async def chase_order(
+        self,
+        params: Union[ChaseOrderParams, str],
+        *,
+        contract_id: str = "",
+        l2_price_bound: str = "",
+        side: Union[OrderSide, str] = "",
+        best_price: str = "",
+        price_bound_ratio: str = "",
+        client_request_id: str = "",
+        l2_expire_time: int = 0,
+        l2_order_hash: str = "",
+    ) -> Dict[str, Any]:
+        """Chase an active limit order to the current same-side best quote.
+
+        Accepts either a :class:`ChaseOrderParams` object or a plain
+        ``order_id`` string:
+
+        - **One-liner**: ``await client.chase_order(order_id)`` automatically
+          resolves ``contract_id``, ``side``, and ``l2_order_hash`` from the
+          local cache (falling back to ``getOrderById`` on cache miss), fetches
+          the live best bid/ask from order book depth, computes a tick-aligned
+          ``l2_price_bound`` using contract metadata, signs, and submits.
+        - **Single-RTT fast path**: pass ``ChaseOrderParams(contract_id=...,
+          order_id=..., l2_price_bound=...)`` or ``side`` + ``best_price`` to
+          skip all extra lookups.
+
+        Returns:
+            API response containing the ``OrderAmendment`` record.
+        """
+        if isinstance(params, str):
+            chase_params = ChaseOrderParams(
+                contract_id=contract_id,
+                order_id=params,
+                l2_price_bound=l2_price_bound,
+                side=side,
+                best_price=best_price,
+                price_bound_ratio=price_bound_ratio,
+                client_request_id=client_request_id,
+                l2_expire_time=l2_expire_time,
+                l2_order_hash=l2_order_hash,
+            )
+        else:
+            chase_params = params
+
+        has_bound = bool((chase_params.l2_price_bound or "").strip())
+        need_contract = not (chase_params.contract_id or "").strip()
+        need_side = not has_bound and not chase_params.side
+
+        resolved_contract_id = (chase_params.contract_id or "").strip()
+        resolved_side = chase_params.side
+        resolved_best_price = (chase_params.best_price or "").strip()
+
+        if need_contract or need_side:
+            cached = await self._ensure_order_context(
+                chase_params.order_id,
+                need_contract=need_contract,
+                need_side=need_side,
+            )
+            if not resolved_contract_id:
+                resolved_contract_id = cached.get("contract_id", "")
+            if not resolved_side and cached.get("side"):
+                resolved_side = cached["side"]
+
+        if not has_bound and not resolved_best_price:
+            if not resolved_contract_id:
+                raise ValueError("contract_id is required")
+            if not resolved_side:
+                raise ValueError("order side is required to auto-calculate l2_price_bound")
+            resolved_best_price = await self._get_best_quote_price(
+                resolved_contract_id, resolved_side
+            )
+
+        resolved = ChaseOrderParams(
+            contract_id=resolved_contract_id,
+            order_id=chase_params.order_id,
+            l2_price_bound=chase_params.l2_price_bound,
+            side=resolved_side,
+            best_price=resolved_best_price,
+            price_bound_ratio=chase_params.price_bound_ratio,
+            client_request_id=chase_params.client_request_id,
+            l2_expire_time=chase_params.l2_expire_time,
+            l2_order_hash=chase_params.l2_order_hash,
+        )
+
+        metadata = await self.get_metadata()
+        if not metadata:
+            raise ValueError("failed to get metadata")
+        return await self.order.chase_order(resolved, metadata.get("data", {}))
+
+    async def get_order_amendment_by_client_order_id(
+        self, client_request_id_list: List[str]
+    ) -> Dict[str, Any]:
+        """Query order amend/chase records by client request IDs.
+
+        Args:
+            client_request_id_list: List of ``clientRequestId`` values from
+                previous ``amend_order`` or ``chase_order`` calls.
+
+        Returns:
+            API response containing a list of matching ``OrderAmendment`` records.
+        """
+        return await self.order.get_order_amendment_by_client_order_id(client_request_id_list)
+
+    async def get_orders_by_id(self, order_id_list: List[str]) -> Dict[str, Any]:
+        """Retrieve orders by exchange order IDs (also refreshes local order cache)."""
+        return await self.order.get_orders_by_id(order_id_list)
+
+    async def get_orders_by_client_order_id(self, client_order_id_list: List[str]) -> Dict[str, Any]:
+        """Retrieve orders by client order IDs (also refreshes local order cache)."""
+        return await self.order.get_orders_by_client_order_id(client_order_id_list)
 
     async def get_active_orders(self, params: GetActiveOrderParams) -> Dict[str, Any]:
         return await self.order.get_active_orders(params)

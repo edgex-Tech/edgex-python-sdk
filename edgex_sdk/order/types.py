@@ -162,6 +162,128 @@ class CancelOrderParams:
         self.contract_id = contract_id
 
 
+class AmendOrderParams:
+    """Parameters for amending an active order.
+
+    Attributes:
+        contract_id: Numeric contract ID of the target order. Optional when
+            calling ``Client.amend_order`` — the SDK resolves it automatically
+            from its local cache or by looking up ``order_id``.
+        order_id: Exchange order ID to amend (required).
+        size: Target total order size (must exceed the already filled size).
+            For resting limit orders, omit to keep the current order size
+            (auto-filled by ``Client.amend_order``).
+        price: Target order price aligned to the contract tick size. For
+            resting limit orders, omit to keep the current order price
+            (auto-filled by ``Client.amend_order``). Omit for market or
+            position TP/SL orders.
+        trigger_price: Target trigger price for untriggered conditional or TP/SL
+            orders. Omit for resting limit orders.
+        trigger_price_type: Price source for ``trigger_price`` (``LAST_PRICE``,
+            ``ORACLE_PRICE``, or ``INDEX_PRICE``). Required when amending
+            untriggered conditional orders; omit for resting limit orders.
+        client_request_id: Optional idempotency key for this amendment request.
+            Auto-generated when omitted.
+        l2_expire_time: Optional signature expiration timestamp in milliseconds.
+            Defaults to 30 days from now when omitted or ``0``.
+        l2_order_hash: Optional 32-byte hex EIP-712 hash of the target order.
+            When omitted, the SDK automatically reuses the cached hash for
+            orders created or queried through this client instance.
+    """
+
+    def __init__(
+        self,
+        contract_id: str = "",
+        order_id: str = "",
+        size: str = "",
+        price: str = "",
+        trigger_price: str = "",
+        trigger_price_type: Union[TriggerPriceType, str] = "",
+        client_request_id: str = "",
+        l2_expire_time: int = 0,
+        l2_order_hash: str = "",
+    ):
+        if not (order_id or "").strip():
+            raise ValueError("order_id is required")
+        self.contract_id = contract_id
+        self.order_id = order_id
+        self.size = size
+        self.price = price
+        self.trigger_price = trigger_price
+        if trigger_price_type:
+            self.trigger_price_type = _coerce_enum(
+                trigger_price_type,
+                TriggerPriceType,
+                "trigger price type",
+            )
+        else:
+            self.trigger_price_type = ""
+        self.client_request_id = client_request_id
+        self.l2_expire_time = l2_expire_time
+        self.l2_order_hash = l2_order_hash
+
+
+class ChaseOrderParams:
+    """Parameters for chasing an active limit order to the same-side best quote.
+
+    When calling ``Client.chase_order``, only ``order_id`` is strictly required:
+    the SDK can automatically resolve ``contract_id``, ``side``, ``l2_order_hash``,
+    and the live top-of-book quote to derive a tick-aligned ``l2_price_bound``.
+    For latency-sensitive single-RTT execution, pass ``contract_id`` together
+    with either ``l2_price_bound`` or ``side`` + ``best_price``.
+
+    Attributes:
+        contract_id: Numeric contract ID of the target order (optional with
+            ``Client.chase_order`` when cached or looked up automatically).
+        order_id: Exchange order ID to chase (required).
+        l2_price_bound: Worst acceptable execution price (upper bound for BUY,
+            lower bound for SELL), aligned to the contract tick size. Optional
+            when auto-calculated from ``side`` + ``best_price`` or live depth.
+        side: Order side (``OrderSide.BUY`` or ``OrderSide.SELL``). Optional
+            when ``l2_price_bound`` is provided or cached by the client.
+        best_price: Reference top-of-book price (best bid for BUY, best ask for
+            SELL) used with ``side`` when ``l2_price_bound`` is empty. When
+            omitted on ``Client.chase_order``, the SDK fetches live depth.
+        price_bound_ratio: Optional relative protection offset (for example,
+            ``"0.05"`` for 5%). Defaults to ``metadata.global.chasePriceBoundRatio``
+            (or ``"0.05"`` if unavailable) when auto-computing ``l2_price_bound``.
+        client_request_id: Optional idempotency key for this chase request.
+            Auto-generated when omitted.
+        l2_expire_time: Optional signature expiration timestamp in milliseconds.
+            Defaults to 30 days from now when omitted or ``0``.
+        l2_order_hash: Optional 32-byte hex EIP-712 hash of the target order.
+            When omitted, the SDK automatically reuses the cached hash for
+            orders created or queried through this client instance.
+    """
+
+    def __init__(
+        self,
+        contract_id: str = "",
+        order_id: str = "",
+        l2_price_bound: str = "",
+        side: Union[OrderSide, str] = "",
+        best_price: str = "",
+        price_bound_ratio: str = "",
+        client_request_id: str = "",
+        l2_expire_time: int = 0,
+        l2_order_hash: str = "",
+    ):
+        if not (order_id or "").strip():
+            raise ValueError("order_id is required")
+        coerced_side: Union[OrderSide, str] = (
+            _coerce_enum(side, OrderSide, "order side") if side else ""
+        )
+        self.contract_id = contract_id
+        self.order_id = order_id
+        self.l2_price_bound = l2_price_bound
+        self.side = coerced_side
+        self.best_price = best_price
+        self.price_bound_ratio = price_bound_ratio
+        self.client_request_id = client_request_id
+        self.l2_expire_time = l2_expire_time
+        self.l2_order_hash = l2_order_hash
+
+
 class GetActiveOrderParams:
     def __init__(
         self,
