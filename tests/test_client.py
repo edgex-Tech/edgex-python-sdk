@@ -148,6 +148,113 @@ class TestClient(unittest.TestCase):
         self.assertEqual(args.type, OrderType.MARKET)
         self.assertEqual(result, {"code": "SUCCESS", "data": {"orderId": "123"}})
 
+    def test_amend_limit_order(self):
+        """Test amend_limit_order convenience method."""
+        self.client.amend_order = AsyncMock(
+            return_value={"code": "SUCCESS", "data": {"orderId": "123", "status": "AMENDMENT_ACCEPTED"}}
+        )
+
+        result = asyncio.run(
+            self.client.amend_limit_order(
+                contract_id="10000001",
+                order_id="123",
+                price="30500",
+                size="0.002",
+                client_request_id="amend-1",
+            )
+        )
+
+        self.client.amend_order.assert_called_once()
+        args = self.client.amend_order.call_args[0][0]
+        self.assertEqual(args.contract_id, "10000001")
+        self.assertEqual(args.order_id, "123")
+        self.assertEqual(args.price, "30500")
+        self.assertEqual(args.size, "0.002")
+        self.assertEqual(args.client_request_id, "amend-1")
+        self.assertEqual(result["data"]["orderId"], "123")
+
+    def test_amend_and_chase_one_liners_hydrate_from_order_and_depth(self):
+        """Test 1-line amend_limit_order and chase_order with cold cache."""
+        metadata = {
+            "data": {
+                "global": {
+                    "nativeChainId": "42161",
+                    "contractAddress": "0x0000000000000000000000000000000000000001",
+                    "chasePriceBoundRatio": "0.05",
+                },
+                "coinList": [{"coinId": "2", "resolution": "1000000"}],
+                "contractList": [{
+                    "contractId": "10000001",
+                    "quoteCoinId": "2",
+                    "tickSize": "0.10",
+                    "resolution": "1000",
+                    "defaultTakerFeeRate": "0.0005",
+                    "defaultMakerFeeRate": "0.0002",
+                }],
+            }
+        }
+        order_hash = "0x" + "55" * 32
+        calls = []
+
+        async def fake_req(method, path, data=None, params=None):
+            calls.append((method, path, data, params))
+            if path.endswith("/getOrderById"):
+                return {
+                    "code": "SUCCESS",
+                    "data": [{
+                        "id": "9009",
+                        "contractId": "10000001",
+                        "side": "BUY",
+                        "type": "LIMIT",
+                        "price": "100.00",
+                        "size": "1.2",
+                        "orderHash": order_hash,
+                    }],
+                }
+            return {"code": "SUCCESS", "data": {"orderId": "9009", "status": "AMENDMENT_ACCEPTED"}}
+
+        self.client.get_metadata = AsyncMock(return_value=metadata)
+        self.client.async_client.resolve_trading_signer_address = MagicMock(
+            return_value="0x0000000000000000000000000000000000000002"
+        )
+        self.client.async_client.sign_typed_data_with_trading_key = MagicMock(
+            return_value="0x" + "11" * 65
+        )
+        self.client.async_client.make_authenticated_request = AsyncMock(side_effect=fake_req)
+        self.client.quote.get_order_book_depth = AsyncMock(
+            return_value={"code": "SUCCESS", "data": [{"bids": [{"price": "100.15"}], "asks": [{"price": "100.25"}]}]}
+        )
+
+        # 1. Cold-cache price-only amend hydrates once via getOrderById
+        asyncio.run(self.client.amend_limit_order("9009", price="101.00"))
+        self.assertEqual([c[1] for c in calls], [
+            "/api/v2/private/order/getOrderById",
+            "/api/v2/private/order/amendOrder",
+        ])
+        amend_body = calls[1][2]
+        self.assertEqual(amend_body["price"], "101.00")
+        self.assertEqual(amend_body["size"], "1.2")
+        self.assertEqual(amend_body["l2OrderHash"], order_hash)
+
+        # 2. One-line chase_order(order_id) uses cached contract/side/hash + live depth
+        calls.clear()
+        asyncio.run(self.client.chase_order("9009"))
+        self.assertEqual([c[1] for c in calls], ["/api/v2/private/order/chaseOrder"])
+        self.client.quote.get_order_book_depth.assert_awaited_once()
+        chase_body = calls[0][2]
+        self.assertEqual(chase_body["l2PriceBound"], "105.1")
+        self.assertEqual(chase_body["l2OrderHash"], order_hash)
+
+        # 3. Post-chase size-only amend sees cleared price -> refreshes via getOrderById once
+        calls.clear()
+        asyncio.run(self.client.amend_limit_order("9009", size="2.0"))
+        self.assertEqual([c[1] for c in calls], [
+            "/api/v2/private/order/getOrderById",
+            "/api/v2/private/order/amendOrder",
+        ])
+        self.assertEqual(calls[1][2]["price"], "100.00")
+        self.assertEqual(calls[1][2]["size"], "2.0")
+
     def test_create_order_params_normalizes_string_enums(self):
         params = CreateOrderParams(
             contract_id="30000043",

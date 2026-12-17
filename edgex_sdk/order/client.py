@@ -1,15 +1,23 @@
+from collections import OrderedDict
 import time
-from decimal import Decimal
-from typing import Dict, Any, List
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from typing import Dict, Any, List, Union
 
 from ..internal.async_client import AsyncClient
 from ..internal.eip712 import (
+    AMEND_ORDER_PARAMS_TYPE,
+    AMEND_ORDER_PARAMS_V1_TYPE,
     EIP712_DOMAIN_TYPE,
     ORDER_BASE_TYPE,
     LIMIT_ORDER_PARAMS_TYPE,
     build_eip712_domain,
+    hash_typed_data,
+    keccak256_bytes,
+    parse_bytes32,
 )
 from .types import (
+    AmendOrderParams,
+    ChaseOrderParams,
     CreateOrderParams,
     CancelOrderParams,
     GetActiveOrderParams,
@@ -19,6 +27,71 @@ from .types import (
     OrderType,
     OrderSide,
 )
+
+
+PRICE_TYPE_NUMBER = {
+    "": 0,
+    "UNKNOWN_PRICE_TYPE": 0,
+    "ORACLE_PRICE": 1,
+    "INDEX_PRICE": 2,
+    "LAST_PRICE": 3,
+    "ASK1_PRICE": 4,
+    "BID1_PRICE": 5,
+    "OPEN_INTEREST": 6,
+    "MARK_PRICE": 7,
+}
+
+AMEND_OPERATION_AMEND = 1
+AMEND_OPERATION_CHASE = 2
+
+
+def calculate_chase_price_bound(
+    side: Union[OrderSide, str],
+    best_price: Union[Decimal, str],
+    tick_size: Union[Decimal, str],
+    ratio: Union[Decimal, str] = Decimal("0.05"),
+) -> str:
+    """Calculate a tick-aligned protection price bound for a chase order.
+
+    For BUY orders, returns ``best_price * (1 + ratio)`` rounded down (floor)
+    to ``tick_size``. For SELL orders, returns ``best_price * (1 - ratio)``
+    rounded up (ceiling) to ``tick_size``.
+
+    Args:
+        side: Order side (``OrderSide.BUY``/``"BUY"`` or ``OrderSide.SELL``/``"SELL"``).
+        best_price: Positive reference price (typically current best bid or best ask).
+        tick_size: Positive contract price tick size from exchange metadata.
+        ratio: Non-negative protection offset ratio (default ``"0.05"``, i.e. 5%).
+
+    Returns:
+        Plain decimal string representation of the tick-aligned price bound.
+    """
+    side_val = _enum_or_value(side)
+    best = Decimal(str(best_price))
+    tick = Decimal(str(tick_size))
+    r = Decimal(str(ratio))
+    if best <= 0:
+        raise ValueError("best_price must be positive")
+    if tick <= 0:
+        raise ValueError("tick_size must be positive")
+    if r < 0:
+        raise ValueError("ratio must be non-negative")
+    if side_val == OrderSide.BUY.value:
+        raw = best * (Decimal("1") + r)
+        bound = (raw / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+    elif side_val == OrderSide.SELL.value:
+        raw = best * (Decimal("1") - r)
+        bound = (raw / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+    else:
+        raise ValueError(f"invalid order side: {side}")
+    return format(bound.normalize(), "f") if bound != 0 else "0"
+
+
+def _scale_optional_decimal(value: str, resolution: Decimal) -> int:
+    text = (value or "").strip()
+    if not text:
+        return 0
+    return int(Decimal(text) * resolution)
 
 
 def _parse_max_fee_rate(contract: Dict[str, Any]) -> Decimal:
@@ -60,9 +133,76 @@ def _serialize_open_tpsl(params: Any) -> Dict[str, Any]:
     }
 
 
+ORDER_STATE_CACHE_MAX_SIZE = 10000
+
+
 class Client:
     def __init__(self, async_client: AsyncClient):
         self.async_client = async_client
+        self._order_cache: "OrderedDict[str, Dict[str, str]]" = OrderedDict()
+
+    def _cache_order_state(
+        self,
+        order_id: Any,
+        *,
+        contract_id: Any = "",
+        side: Any = "",
+        order_type: Any = "",
+        price: Any = "",
+        size: Any = "",
+        order_hash: Any = "",
+        clear_price: bool = False,
+    ) -> None:
+        """Record known order metadata in a bounded local LRU cache."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return
+        entry = dict(self._order_cache.get(oid, {}))
+        updates = {
+            "contract_id": str(_enum_or_value(contract_id) or "").strip(),
+            "side": str(_enum_or_value(side) or "").strip(),
+            "order_type": str(_enum_or_value(order_type) or "").strip(),
+            "price": str(price or "").strip(),
+            "size": str(size or "").strip(),
+            "order_hash": str(order_hash or "").strip(),
+        }
+        for key, value in updates.items():
+            if value:
+                entry[key] = value
+        if clear_price:
+            entry["price"] = ""
+        if not any(entry.values()):
+            return
+        self._order_cache[oid] = entry
+        self._order_cache.move_to_end(oid)
+        while len(self._order_cache) > ORDER_STATE_CACHE_MAX_SIZE:
+            self._order_cache.popitem(last=False)
+
+    def get_cached_order(self, order_id: Any) -> Dict[str, str]:
+        """Return a shallow copy of cached order fields for ``order_id``, or ``{}``."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return {}
+        entry = self._order_cache.get(oid)
+        if not entry:
+            return {}
+        self._order_cache.move_to_end(oid)
+        return dict(entry)
+
+    def _cache_orders_from_list(self, orders: Any) -> None:
+        if not isinstance(orders, list):
+            return
+        for item in orders:
+            if isinstance(item, dict):
+                self._cache_order_state(
+                    item.get("id"),
+                    contract_id=item.get("contractId"),
+                    side=item.get("side"),
+                    order_type=item.get("type"),
+                    price=item.get("price"),
+                    size=item.get("size"),
+                    order_hash=item.get("orderHash"),
+                )
 
     async def create_order(self, params: CreateOrderParams, metadata: Dict[str, Any], l2_price: Decimal) -> Dict[str, Any]:
         if not params.time_in_force:
@@ -149,6 +289,10 @@ class Client:
         }
 
         l2_signature = self.async_client.sign_typed_data_with_trading_key(typed_data)
+        try:
+            local_order_hash = hash_typed_data(typed_data)
+        except Exception:
+            local_order_hash = ""
 
         price = params.price
         if params.type in (OrderType.MARKET, OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET):
@@ -184,10 +328,298 @@ class Client:
             "extraDataJson": params.extra_data_json,
         }
 
-        return await self.async_client.make_authenticated_request(
+        resp = await self.async_client.make_authenticated_request(
             method="POST",
             path="/api/v2/private/order/createOrder",
             data=body,
+        )
+        if isinstance(resp, dict):
+            data = resp.get("data")
+            if isinstance(data, dict):
+                order_id = data.get("orderId")
+                order_hash = (data.get("orderHash") or "").strip() or local_order_hash
+                self._cache_order_state(
+                    order_id,
+                    contract_id=params.contract_id,
+                    side=params.side,
+                    order_type=params.type,
+                    price=price,
+                    size=params.size,
+                    order_hash=order_hash,
+                )
+        return resp
+
+    def _build_amendment_signature(
+        self,
+        metadata: Dict[str, Any],
+        contract_id: str,
+        order_id: str,
+        client_request_id: str,
+        operation: int,
+        price: str,
+        size: str,
+        trigger_price: str,
+        trigger_price_type: str,
+        l2_nonce: int,
+        l2_expire_time: int,
+        l2_order_hash: str,
+    ) -> str:
+        contract, quote_coin = self._resolve_contract_and_quote_coin(metadata, contract_id)
+        if not self.async_client.trading_private_key:
+            raise ValueError("trading private key is required for v2 EIP-712 order signing")
+
+        contract_resolution = self.async_client.parse_resolution(contract.get("resolution", ""))
+        quote_resolution = self.async_client.parse_resolution(quote_coin.get("resolution", ""))
+
+        price_scaled = _scale_optional_decimal(price, quote_resolution)
+        size_scaled = _scale_optional_decimal(size, contract_resolution)
+        trigger_price_scaled = _scale_optional_decimal(trigger_price, quote_resolution)
+
+        price_type_key = (trigger_price_type or "").strip()
+        if price_type_key not in PRICE_TYPE_NUMBER:
+            raise ValueError(f"invalid trigger_price_type: {trigger_price_type}")
+        trigger_price_type_num = PRICE_TYPE_NUMBER[price_type_key]
+
+        trading_signer = self.async_client.resolve_trading_signer_address()
+        global_data = metadata.get("global", {})
+        chain_id = (global_data.get("nativeChainId") or global_data.get("chainId") or "").strip()
+        verifying_contract = (global_data.get("contractAddress") or "").strip()
+        if not chain_id:
+            raise ValueError("metadata.global.nativeChainId/chainId is required")
+        if not verifying_contract:
+            raise ValueError("metadata.global.contractAddress is required")
+
+        domain = build_eip712_domain("EdgeX", "1", chain_id, verifying_contract)
+        client_request_id_hash = keccak256_bytes(client_request_id.encode("utf-8"))
+
+        order_hash_hex = (l2_order_hash or "").strip()
+        message: Dict[str, Any] = {
+            "accountId": str(self.async_client.get_account_id()),
+            "orderId": str(order_id),
+            "clientRequestIdHash": client_request_id_hash,
+            "operation": operation,
+            "price": str(price_scaled),
+            "size": str(size_scaled),
+            "triggerPrice": str(trigger_price_scaled),
+            "triggerPriceType": trigger_price_type_num,
+            "nonce": str(l2_nonce),
+            "expirationTimestamp": str(l2_expire_time // 1000),
+            "signer": trading_signer,
+        }
+        if order_hash_hex:
+            message["orderHash"] = parse_bytes32(order_hash_hex)
+            amend_type = AMEND_ORDER_PARAMS_TYPE
+        else:
+            amend_type = AMEND_ORDER_PARAMS_V1_TYPE
+
+        typed_data = {
+            "types": {
+                "EIP712Domain": EIP712_DOMAIN_TYPE,
+                "AmendOrderParams": amend_type,
+            },
+            "primaryType": "AmendOrderParams",
+            "domain": domain,
+            "message": message,
+        }
+        return self.async_client.sign_typed_data_with_trading_key(typed_data)
+
+    async def amend_order(self, params: AmendOrderParams, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Sign and submit an order amendment request (``POST /api/v2/private/order/amendOrder``).
+
+        Automatically fills omitted ``contract_id`` and ``l2_order_hash`` from
+        the client's local cache populated by previous ``create_order`` and
+        order-query calls. For cached resting ``LIMIT`` orders (when no trigger
+        fields are provided), omitting either ``price`` or ``size`` reuses the
+        cached value for the unchanged field.
+        """
+        cached = self.get_cached_order(params.order_id)
+        contract_id = (params.contract_id or "").strip() or cached.get("contract_id", "")
+        if not contract_id:
+            raise ValueError("contract_id is required")
+
+        trigger_price = (params.trigger_price or "").strip()
+        trigger_price_type = _enum_or_value(params.trigger_price_type) if params.trigger_price_type else ""
+
+        price = (params.price or "").strip()
+        size = (params.size or "").strip()
+        if not trigger_price and not trigger_price_type and cached.get("order_type") == OrderType.LIMIT.value:
+            if not price and cached.get("price"):
+                price = cached["price"]
+            if not size and cached.get("size"):
+                size = cached["size"]
+
+        client_request_id = params.client_request_id or self.async_client.get_random_client_id()
+        l2_nonce = self.async_client.calc_nonce(client_request_id)
+
+        now_millis = int(time.time() * 1000)
+        order_expire_window = 30 * 24 * 60 * 60 * 1000
+        l2_expire_time = params.l2_expire_time or (now_millis + order_expire_window)
+
+        l2_order_hash = (params.l2_order_hash or "").strip() or cached.get("order_hash", "")
+
+        l2_signature = self._build_amendment_signature(
+            metadata=metadata,
+            contract_id=contract_id,
+            order_id=params.order_id,
+            client_request_id=client_request_id,
+            operation=AMEND_OPERATION_AMEND,
+            price=price,
+            size=size,
+            trigger_price=trigger_price,
+            trigger_price_type=trigger_price_type,
+            l2_nonce=l2_nonce,
+            l2_expire_time=l2_expire_time,
+            l2_order_hash=l2_order_hash,
+        )
+
+        body: Dict[str, Any] = {
+            "accountId": str(self.async_client.get_account_id()),
+            "orderId": str(params.order_id),
+            "clientRequestId": client_request_id,
+            "l2Nonce": str(l2_nonce),
+            "l2ExpireTime": str(l2_expire_time),
+            "l2Signature": l2_signature,
+        }
+        if size:
+            body["size"] = size
+        if price:
+            body["price"] = price
+        if trigger_price:
+            body["triggerPrice"] = trigger_price
+        if trigger_price_type:
+            body["triggerPriceType"] = trigger_price_type
+        if l2_order_hash:
+            body["l2OrderHash"] = l2_order_hash
+
+        resp = await self.async_client.make_authenticated_request(
+            method="POST",
+            path="/api/v2/private/order/amendOrder",
+            data=body,
+        )
+        if isinstance(resp, dict) and resp.get("code") == "SUCCESS":
+            self._cache_order_state(
+                params.order_id,
+                contract_id=contract_id,
+                price=price,
+                size=size,
+                order_hash=l2_order_hash,
+            )
+        return resp
+
+    def _resolve_chase_price_bound(
+        self,
+        params: ChaseOrderParams,
+        contract_id: str,
+        side: Union[OrderSide, str],
+        metadata: Dict[str, Any],
+    ) -> str:
+        explicit = (params.l2_price_bound or "").strip()
+        if explicit:
+            return explicit
+        if not side or not (params.best_price or "").strip():
+            raise ValueError(
+                "either l2_price_bound or both side and best_price must be provided"
+            )
+        contract, _ = self._resolve_contract_and_quote_coin(metadata, contract_id)
+        tick_size = (contract.get("tickSize") or "").strip()
+        if not tick_size:
+            raise ValueError(f"contract tickSize is required to auto-calculate l2_price_bound: {contract_id}")
+        global_data = metadata.get("global", {}) if isinstance(metadata, dict) else {}
+        ratio = (
+            (params.price_bound_ratio or "").strip()
+            or (global_data.get("chasePriceBoundRatio") or "").strip()
+            or "0.05"
+        )
+        return calculate_chase_price_bound(
+            side=side,
+            best_price=params.best_price,
+            tick_size=tick_size,
+            ratio=ratio,
+        )
+
+    async def chase_order(self, params: ChaseOrderParams, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Sign and submit a chase order request (``POST /api/v2/private/order/chaseOrder``).
+
+        Automatically resolves omitted ``contract_id``, ``side``, and
+        ``l2_order_hash`` from the local cache when available. If
+        ``params.l2_price_bound`` is empty, calculates a tick-aligned bound
+        from ``side``, ``params.best_price``, the contract's ``tickSize``, and
+        ``params.price_bound_ratio`` (defaulting to
+        ``metadata.global.chasePriceBoundRatio`` or ``0.05``).
+        """
+        cached = self.get_cached_order(params.order_id)
+        contract_id = (params.contract_id or "").strip() or cached.get("contract_id", "")
+        if not contract_id:
+            raise ValueError("contract_id is required")
+        side = params.side or cached.get("side", "")
+
+        l2_price_bound = self._resolve_chase_price_bound(params, contract_id, side, metadata)
+        client_request_id = params.client_request_id or self.async_client.get_random_client_id()
+        l2_nonce = self.async_client.calc_nonce(client_request_id)
+
+        now_millis = int(time.time() * 1000)
+        order_expire_window = 30 * 24 * 60 * 60 * 1000
+        l2_expire_time = params.l2_expire_time or (now_millis + order_expire_window)
+        l2_order_hash = (params.l2_order_hash or "").strip() or cached.get("order_hash", "")
+
+        l2_signature = self._build_amendment_signature(
+            metadata=metadata,
+            contract_id=contract_id,
+            order_id=params.order_id,
+            client_request_id=client_request_id,
+            operation=AMEND_OPERATION_CHASE,
+            price=l2_price_bound,
+            size="",
+            trigger_price="",
+            trigger_price_type="",
+            l2_nonce=l2_nonce,
+            l2_expire_time=l2_expire_time,
+            l2_order_hash=l2_order_hash,
+        )
+
+        body: Dict[str, Any] = {
+            "accountId": str(self.async_client.get_account_id()),
+            "orderId": str(params.order_id),
+            "clientRequestId": client_request_id,
+            "l2PriceBound": l2_price_bound,
+            "l2Nonce": str(l2_nonce),
+            "l2ExpireTime": str(l2_expire_time),
+            "l2Signature": l2_signature,
+        }
+        if l2_order_hash:
+            body["l2OrderHash"] = l2_order_hash
+
+        resp = await self.async_client.make_authenticated_request(
+            method="POST",
+            path="/api/v2/private/order/chaseOrder",
+            data=body,
+        )
+        if isinstance(resp, dict) and resp.get("code") == "SUCCESS":
+            # A chase moves the resting price to live top-of-book; clear cached price
+            # so a subsequent partial size-only amend refreshes the authoritative price.
+            self._cache_order_state(
+                params.order_id,
+                contract_id=contract_id,
+                side=side,
+                order_hash=l2_order_hash,
+                clear_price=True,
+            )
+        return resp
+
+    async def get_order_amendment_by_client_order_id(
+        self, client_request_id_list: List[str]
+    ) -> Dict[str, Any]:
+        """Query amend/chase amendment records by ``clientRequestId`` list."""
+        if not client_request_id_list:
+            raise ValueError("client_request_id_list must not be empty")
+        query_params = {
+            "accountId": str(self.async_client.get_account_id()),
+            "clientRequestIdList": ",".join(client_request_id_list),
+        }
+        return await self.async_client.make_authenticated_request(
+            method="GET",
+            path="/api/v2/private/order/getOrderAmendmentByClientOrderId",
+            params=query_params,
         )
 
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
@@ -249,11 +681,14 @@ class Client:
         if params.filter_end_created_time_exclusive > 0:
             query_params["filterEndCreatedTimeExclusive"] = str(params.filter_end_created_time_exclusive)
 
-        return await self.async_client.make_authenticated_request(
+        resp = await self.async_client.make_authenticated_request(
             method="GET",
             path="/api/v2/private/order/getActiveOrderPage",
             params=query_params,
         )
+        if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+            self._cache_orders_from_list(resp["data"].get("dataList"))
+        return resp
 
     async def get_order_fill_transactions(self, params: OrderFillTransactionParams) -> Dict[str, Any]:
         query_params = {"accountId": str(self.async_client.get_account_id())}
@@ -320,27 +755,36 @@ class Client:
         if params.filter_order_id_list:
             query_params["filterOrderIdList"] = ",".join(params.filter_order_id_list)
 
-        return await self.async_client.make_authenticated_request(
+        resp = await self.async_client.make_authenticated_request(
             method="GET",
             path="/api/v2/private/order/getHistoryOrderPage",
             params=query_params,
         )
+        if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+            self._cache_orders_from_list(resp["data"].get("dataList"))
+        return resp
 
     async def get_orders_by_id(self, order_id_list: List[str]) -> Dict[str, Any]:
         query_params = {
             "accountId": str(self.async_client.get_account_id()),
             "orderIdList": ",".join(order_id_list),
         }
-        return await self.async_client.make_authenticated_request(
+        resp = await self.async_client.make_authenticated_request(
             method="GET", path="/api/v2/private/order/getOrderById", params=query_params)
+        if isinstance(resp, dict):
+            self._cache_orders_from_list(resp.get("data"))
+        return resp
 
     async def get_orders_by_client_order_id(self, client_order_id_list: List[str]) -> Dict[str, Any]:
         query_params = {
             "accountId": str(self.async_client.get_account_id()),
             "clientOrderIdList": ",".join(client_order_id_list),
         }
-        return await self.async_client.make_authenticated_request(
+        resp = await self.async_client.make_authenticated_request(
             method="GET", path="/api/v2/private/order/getOrderByClientOrderId", params=query_params)
+        if isinstance(resp, dict):
+            self._cache_orders_from_list(resp.get("data"))
+        return resp
 
     async def get_max_order_size(self, contract_id: str, price: float) -> Dict[str, Any]:
         data = {
