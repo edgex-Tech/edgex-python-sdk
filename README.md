@@ -156,10 +156,10 @@ The SDK currently supports the following API modules:
 
 - **Account API**: Manage account positions, retrieve position transactions, and handle collateral transactions
   - Get account positions
-  - Get position by contract ID
-  - Get position transaction history
-  - Get collateral transaction details
-  - Update leverage settings
+  - Get / set account position mode (`ONE_WAY` or `HEDGE`)
+  - Get position by contract ID (with optional `filter_position_side_list`)
+  - Get position transaction, position term, and collateral transaction history (with `filter_position_side_list`)
+  - Update leverage settings and contract margin mode
 
 - **Unified Asset API**: Current market-maker withdrawal flow
   - Build Spot / Perp V2 withdraw attempts with raw token amounts
@@ -462,6 +462,115 @@ cancel_params = CancelOrderParams(
 )
 cancel_result = await client.cancel_order(cancel_params)
 print(f"Order cancelled: {cancel_result}")
+```
+
+### Hedge Mode (`ONE_WAY` / `HEDGE`)
+
+EdgeX V2 accounts default to **One-Way Mode** (`PositionMode.ONE_WAY`, `positionSide="BOTH"`). Standard perpetual accounts and subaccounts can switch to **Hedge Mode** (`PositionMode.HEDGE`) to hold independent `LONG` and `SHORT` positions simultaneously on the same contract.
+
+#### Key Semantics
+
+- **Switching mode (`set_position_mode`)**: Uses HMAC authentication only (no L2 EIP-712 signature). The account must have zero open positions, zero isolated margin residue, zero active orders (including conditional/TP-SL orders), and zero running strategies across all contracts before switching in either direction.
+- **Order `side` + `position_side` matrix** (`position_side` is **required** when the account is in `HEDGE` mode; omitted or `PositionSide.BOTH` in `ONE_WAY` mode; L2 EIP-712 signing is unchanged):
+  - **Open Long**: `side=OrderSide.BUY`, `position_side=PositionSide.LONG`
+  - **Close Long**: `side=OrderSide.SELL`, `position_side=PositionSide.LONG`, `reduce_only=True`
+  - **Open Short**: `side=OrderSide.SELL`, `position_side=PositionSide.SHORT`
+  - **Close Short**: `side=OrderSide.BUY`, `position_side=PositionSide.SHORT`, `reduce_only=True`
+- **Per-row `reduce_only`**: In Hedge Mode, `reduce_only=True` evaluates strictly against the targeted `LONG` or `SHORT` row and never flips into the opposite side.
+- **Position sizes & net position**: `LONG` rows carry positive `openSize` (e.g. `"0.05"`), while `SHORT` rows continue to carry **negative** `openSize` (e.g. `"-0.02"`). Net exposure on the contract equals `LONG + SHORT`.
+
+> **Warning (`cancel_order` / `cancelAllOrder` across all contracts):** Passing `filter_position_side_list` to `CancelOrderParams` **without** `contract_id` cancels active orders matching those `positionSide` values across **ALL contracts** in the account. Always pass `contract_id` alongside `filter_position_side_list` when you only want to cancel one side on a single contract.
+
+```python
+import json
+from decimal import Decimal
+from edgex_sdk import (
+    CancelOrderParams,
+    Client,
+    CreateOrderParams,
+    FillType,
+    OrderSide,
+    OrderType,
+    PositionMode,
+    PositionSide,
+    TimeInForce,
+)
+
+# 1. Query and switch position mode (account must be flat with no open orders/strategies)
+mode = await client.get_position_mode()
+print(f"Current position mode: {mode['data']['positionMode']}")
+
+await client.set_position_mode(PositionMode.HEDGE)
+
+# 2. Open LONG (BUY + LONG) and Open SHORT (SELL + SHORT) on the same contract
+open_long = await client.create_limit_order(
+    contract_id="10000001",
+    size="0.01",
+    price="50000.0",
+    side=OrderSide.BUY,
+    position_side=PositionSide.LONG,
+)
+
+open_short = await client.create_limit_order(
+    contract_id="10000001",
+    size="0.01",
+    price="120000.0",
+    side=OrderSide.SELL,
+    position_side=PositionSide.SHORT,
+)
+
+# 3. Close LONG (SELL + LONG + reduce_only=True) / Close SHORT (BUY + SHORT + reduce_only=True)
+close_long = await client.create_order(
+    CreateOrderParams(
+        contract_id="10000001",
+        price="0",
+        size="0.01",
+        type=OrderType.MARKET,
+        side=OrderSide.SELL,
+        time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+        reduce_only=True,
+        position_side=PositionSide.LONG,
+    )
+)
+
+# 4. Query SHORT position row (SHORT openSize is negative; net = LONG + SHORT) & max order size
+short_rows = await client.account.get_position_by_contract_id(
+    contract_id_list=["10000001"],
+    filter_position_side_list=[PositionSide.SHORT],
+)
+max_long = await client.get_max_order_size(
+    "10000001", Decimal("50000.0"), position_side=PositionSide.LONG
+)
+
+# 5. Cancel all SHORT orders on contract 10000001 only
+# WARNING: Omitting contract_id cancels SHORT orders across ALL contracts!
+await client.cancel_order(
+    CancelOrderParams(
+        contract_id="10000001",
+        filter_position_side_list=[PositionSide.SHORT],
+    )
+)
+```
+
+#### Private WebSocket Events in Hedge Mode
+
+Private `trade-event` pushes dispatch handlers registered by event name (e.g. `"POSITION_MODE_UPDATE"`, `"ORDER_UPDATE"`) as well as non-empty data group keys (`"account"`, `"order"`, `"position"`, `"positionTermList"`, `"strategy"`, `"forceTradeList"`, etc.). Cross-margin auto-hedge liquidation records report `fillType` / `lastCloseFillType` = `FillType.LIQUIDATE_HEDGE.value` (`"LIQUIDATE_HEDGE"`).
+
+```python
+ws_client = ws_manager.get_private_client()
+
+def on_mode_change(raw_msg: str):
+    payload = json.loads(raw_msg)
+    accounts = payload["content"]["data"].get("account", [])
+    print("Position mode updated:", accounts)
+
+def on_position_terms(raw_msg: str):
+    payload = json.loads(raw_msg)
+    terms = payload["content"]["data"].get("positionTermList", [])
+    print("Closed position terms:", terms)
+
+ws_client.on_message("POSITION_MODE_UPDATE", on_mode_change)
+ws_client.on_message("positionTermList", on_position_terms)
 ```
 
 ### Contract IDs

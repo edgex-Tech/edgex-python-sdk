@@ -194,6 +194,14 @@ class CreateOrderParams:
 
 
 class CancelOrderParams:
+    """Parameters for canceling orders.
+
+    Warning:
+        When ``order_id`` and ``client_order_id`` are omitted, ``cancel_order`` invokes
+        ``cancelAllOrder``. Passing ``filter_position_side_list`` without ``contract_id`` cancels
+        matching active orders across **ALL contracts** in the account.
+    """
+
     def __init__(
         self,
         order_id: str = "",

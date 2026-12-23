@@ -177,6 +177,12 @@ class Client:
         return await self.create_withdraw(params)
 
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
+        """Cancel a single order or batch-cancel active orders via ``cancelAllOrder``.
+
+        Warning:
+            Passing ``filter_position_side_list`` without ``contract_id`` cancels matching active
+            orders across **ALL contracts** in the account.
+        """
         return await self.order.cancel_order(params)
 
     async def get_active_orders(self, params: GetActiveOrderParams) -> Dict[str, Any]:

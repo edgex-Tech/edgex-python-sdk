@@ -525,6 +525,52 @@ class HedgeModeWebSocketDispatchTest(unittest.TestCase):
         ws_client._dispatch_private_trade_event(json.dumps(empty_obj), empty_obj)
         self.assertEqual(len(received), 1)
 
+    def test_private_trade_event_dispatches_event_name_and_all_gateway_groups(self):
+        import edgex_sdk
+
+        self.assertEqual(edgex_sdk.__version__, "2.1.0")
+
+        ws_client = WsClient("wss://example", True, 123)
+        calls = {}
+        for key in (
+            "POSITION_MODE_UPDATE",
+            "account",
+            "strategy",
+            "forceTradeList",
+            "forceWithdrawList",
+            "oraclePriceList",
+            "bonusBalanceChangeEvent",
+            "collateral",
+        ):
+            calls[key] = 0
+            ws_client.on_message(key, lambda _m, k=key: calls.__setitem__(k, calls[k] + 1))
+
+        msg_obj = {
+            "type": "trade-event",
+            "content": {
+                "event": "POSITION_MODE_UPDATE",
+                "accountId": "830130555247919588",
+                "data": {
+                    "account": [{"id": "830130555247919588", "positionMode": "HEDGE"}],
+                    "collateral": [],
+                    "strategy": [{"strategyId": "1", "strategyType": "TWAP"}],
+                    "forceTradeList": [{"id": "2"}],
+                    "forceWithdrawList": [{"id": "3"}],
+                    "oraclePriceList": [{"contractId": "10000001", "price": "95000"}],
+                    "bonusBalanceChangeEvent": [{"bonusEventId": "b1"}],
+                },
+            },
+        }
+        ws_client._dispatch_private_trade_event(json.dumps(msg_obj), msg_obj)
+        self.assertEqual(calls["POSITION_MODE_UPDATE"], 1)
+        self.assertEqual(calls["account"], 1)
+        self.assertEqual(calls["strategy"], 1)
+        self.assertEqual(calls["forceTradeList"], 1)
+        self.assertEqual(calls["forceWithdrawList"], 1)
+        self.assertEqual(calls["oraclePriceList"], 1)
+        self.assertEqual(calls["bonusBalanceChangeEvent"], 1)
+        self.assertEqual(calls["collateral"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

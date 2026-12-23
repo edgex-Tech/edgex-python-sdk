@@ -155,7 +155,18 @@ class Client:
 
         data = content.get("data")
         if not isinstance(data, dict):
-            return
+            data = {}
+
+        event_name = content.get("event")
+        if (
+            isinstance(event_name, str)
+            and event_name
+            and event_name != msg.get("type")
+            and event_name not in data
+        ):
+            event_handler = self.handlers.get(event_name)
+            if event_handler:
+                event_handler(message)
 
         for group in (
             "account",
@@ -170,6 +181,11 @@ class Client:
             "transferOut",
             "order",
             "orderFillTransaction",
+            "bonusBalanceChangeEvent",
+            "forceWithdrawList",
+            "forceTradeList",
+            "oraclePriceList",
+            "strategy",
         ):
             payload = data.get(group)
             if payload is None:

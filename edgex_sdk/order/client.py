@@ -197,6 +197,16 @@ class Client:
         )
 
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
+        """Cancel a single order (by ``order_id`` or ``client_order_id``) or batch-cancel active
+        orders via ``POST /api/v2/private/order/cancelAllOrder`` (by ``contract_id`` and/or
+        ``filter_position_side_list``).
+
+        Warning:
+            Passing ``filter_position_side_list`` without ``contract_id`` cancels active orders
+            matching those ``positionSide`` values across **ALL contracts** in the account. Pass
+            ``contract_id`` alongside ``filter_position_side_list`` to scope cancellation to one
+            contract.
+        """
         account_id = str(self.async_client.get_account_id())
 
         if params.order_id:

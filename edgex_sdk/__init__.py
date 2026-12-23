@@ -49,6 +49,9 @@ from .quote.client import (
 )
 
 
+__version__ = "2.1.0"
+
+
 def __getattr__(name):
     if name == "WebSocketManager":
         from .ws.manager import Manager as WebSocketManager
@@ -58,6 +61,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "__version__",
     "Client",
     "CreateOrderParams",
     "CancelOrderParams",
