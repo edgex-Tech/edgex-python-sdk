@@ -193,7 +193,52 @@ class TestClient(unittest.TestCase):
                 }],
             }
         }
-        order_hash = "0x" + "55" * 32
+        # Build a genuinely signed Order fixture via a creator client, then test a fresh cold-cache client.
+        creator = Client(
+            base_url=self.base_url,
+            account_id=self.account_id,
+            trading_private_key=self.trading_private_key,
+        )
+        creator.get_metadata = AsyncMock(return_value=metadata)
+        signed_order_holder = {}
+
+        async def creator_req(method, path, data=None, params=None):
+            sig_hex = data["l2Signature"]
+            if sig_hex.startswith("0x"):
+                sig_hex = sig_hex[2:]
+            signed_order_holder["order"] = {
+                "id": "9009",
+                "accountId": str(self.account_id),
+                "contractId": "10000001",
+                "side": "BUY",
+                "type": "LIMIT",
+                "price": data["price"],
+                "size": data["size"],
+                "expireTime": data["expireTime"],
+                "l2Nonce": data["l2Nonce"],
+                "l2ExpireTime": data["l2ExpireTime"],
+                "l2Value": data["l2Value"],
+                "l2Size": data["l2Size"],
+                "l2LimitFee": data["l2LimitFee"],
+                "l2Signature": {
+                    "r": "0x" + sig_hex[:64],
+                    "s": "0x" + sig_hex[64:128],
+                    "v": "0x" + sig_hex[128:130],
+                },
+                # Spoofed server orderHash must be ignored.
+                "orderHash": "0x" + "55" * 32,
+            }
+            return {"code": "SUCCESS", "data": {"orderId": "9009"}}
+
+        creator.async_client.make_authenticated_request = AsyncMock(side_effect=creator_req)
+        asyncio.run(
+            creator.create_limit_order(
+                contract_id="10000001", size="1.2", price="100.00", side=OrderSide.BUY
+            )
+        )
+        order_hash = creator.order.get_cached_order("9009")["order_hash"]
+        self.assertNotEqual(order_hash, "0x" + "55" * 32)
+
         calls = []
 
         async def fake_req(method, path, data=None, params=None):
@@ -201,25 +246,11 @@ class TestClient(unittest.TestCase):
             if path.endswith("/getOrderById"):
                 return {
                     "code": "SUCCESS",
-                    "data": [{
-                        "id": "9009",
-                        "contractId": "10000001",
-                        "side": "BUY",
-                        "type": "LIMIT",
-                        "price": "100.00",
-                        "size": "1.2",
-                        "orderHash": order_hash,
-                    }],
+                    "data": [signed_order_holder["order"]],
                 }
             return {"code": "SUCCESS", "data": {"orderId": "9009", "status": "AMENDMENT_ACCEPTED"}}
 
         self.client.get_metadata = AsyncMock(return_value=metadata)
-        self.client.async_client.resolve_trading_signer_address = MagicMock(
-            return_value="0x0000000000000000000000000000000000000002"
-        )
-        self.client.async_client.sign_typed_data_with_trading_key = MagicMock(
-            return_value="0x" + "11" * 65
-        )
         self.client.async_client.make_authenticated_request = AsyncMock(side_effect=fake_req)
         self.client.quote.get_order_book_depth = AsyncMock(
             return_value={"code": "SUCCESS", "data": [{"bids": [{"price": "100.15"}], "asks": [{"price": "100.25"}]}]}

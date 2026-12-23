@@ -215,3 +215,59 @@ def hash_typed_data(typed_data: Dict[str, Any]) -> str:
     }
     signable = encode_typed_data(full_message=full_message)
     return "0x" + _hash_eip191_message(signable).hex()
+
+
+def join_l2_signature_hex(signature: Any) -> str:
+    """Pack an ``{r, s, v}`` dict (or 65-byte hex string) into a ``0x``-prefixed 65-byte hex signature."""
+    if isinstance(signature, str):
+        cleaned = signature.strip()
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        if len(cleaned) != 130:
+            raise ValueError("signature hex must be 65 bytes")
+        raw = bytearray.fromhex(cleaned)
+        if raw[64] < 27:
+            raw[64] += 27
+        if raw[64] not in (27, 28):
+            raise ValueError(f"unsupported signature v: {raw[64]}")
+        return "0x" + bytes(raw).hex()
+
+    if not isinstance(signature, dict):
+        raise ValueError("signature must be a dict or hex string")
+
+    def _pad_word(val: Any) -> str:
+        digits = str(val or "").strip()
+        if digits.lower().startswith("0x"):
+            digits = digits[2:]
+        if not digits or len(digits) > 64:
+            raise ValueError("invalid 32-byte signature word")
+        padded = digits.zfill(64).lower()
+        bytes.fromhex(padded)
+        return padded
+
+    r_word = _pad_word(signature.get("r"))
+    s_word = _pad_word(signature.get("s"))
+    v_raw = str(signature.get("v") or "").strip()
+    if not v_raw:
+        raise ValueError("empty signature v")
+    v_num = int(v_raw, 16) if v_raw.lower().startswith("0x") else int(v_raw, 10)
+    if v_num < 27:
+        v_num += 27
+    if v_num not in (27, 28):
+        raise ValueError(f"unsupported signature v: {v_num}")
+    return f"0x{r_word}{s_word}{v_num:02x}"
+
+
+def recover_typed_data_signer(typed_data: Dict[str, Any], signature_hex: str) -> Tuple[str, str]:
+    """Recover ``(checksum_address, digest_hex)`` from a 65-byte EIP-712 signature."""
+    full_message = {
+        "types": typed_data.get("types", {}),
+        "primaryType": typed_data.get("primaryType", ""),
+        "domain": typed_data.get("domain", {}),
+        "message": typed_data.get("message", {}),
+    }
+    signable = encode_typed_data(full_message=full_message)
+    digest_hex = "0x" + _hash_eip191_message(signable).hex()
+    packed = join_l2_signature_hex(signature_hex)
+    recovered = Account.recover_message(signable, signature=bytes.fromhex(packed[2:]))
+    return recovered, digest_hex

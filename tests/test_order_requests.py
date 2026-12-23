@@ -2,6 +2,11 @@ import asyncio
 import unittest
 from decimal import Decimal
 
+from edgex_sdk.internal.eip712 import (
+    derive_address_from_private_key,
+    hash_typed_data,
+    sign_typed_data,
+)
 from edgex_sdk.order.client import Client as OrderClient, calculate_chase_price_bound
 from edgex_sdk.order.types import (
     AmendOrderParams,
@@ -323,12 +328,13 @@ class OrderClientRequestTest(unittest.TestCase):
         )
 
     def test_create_order_caches_order_hash_for_amend_and_chase(self):
-        order_hash = "0x" + "ef" * 32
+        spoofed_hash = "0x" + "ef" * 32
 
         async def fake_request(method, path, data=None, params=None):
             self.fake.calls.append((method, path, data, params))
             if path.endswith("/createOrder"):
-                return {"code": "SUCCESS", "data": {"orderId": "3003", "orderHash": order_hash}}
+                # Server returns a spoofed orderHash; SDK must keep its locally computed EIP-712 digest.
+                return {"code": "SUCCESS", "data": {"orderId": "3003", "orderHash": spoofed_hash}}
             return {"code": "SUCCESS", "data": {}}
 
         self.fake.make_authenticated_request = fake_request
@@ -347,6 +353,8 @@ class OrderClientRequestTest(unittest.TestCase):
                 Decimal("100.00"),
             )
         )
+        create_sign_call = next(call for call in self.fake.calls if call[0] == "sign")
+        expected_local_hash = hash_typed_data(create_sign_call[1])
 
         asyncio.run(
             self.client.amend_order(
@@ -362,7 +370,8 @@ class OrderClientRequestTest(unittest.TestCase):
             )
         )
         amend_req = self.fake.calls[-1]
-        self.assertEqual(amend_req[2]["l2OrderHash"], order_hash)
+        self.assertEqual(amend_req[2]["l2OrderHash"], expected_local_hash)
+        self.assertNotEqual(amend_req[2]["l2OrderHash"], spoofed_hash)
 
         asyncio.run(
             self.client.chase_order(
@@ -377,34 +386,127 @@ class OrderClientRequestTest(unittest.TestCase):
             )
         )
         chase_req = self.fake.calls[-1]
-        self.assertEqual(chase_req[2]["l2OrderHash"], order_hash)
+        self.assertEqual(chase_req[2]["l2OrderHash"], expected_local_hash)
 
-    def test_get_orders_by_id_caches_order_hash_for_amend(self):
-        order_hash = "0x" + "42" * 32
+    def _build_signed_order_fixture(self, priv_key: str, order_id: str, price: str = "100.00", size: str = "1.0"):
+        helper_fake = FakeAsyncClient()
+        signer_addr = derive_address_from_private_key(priv_key)
+        helper_fake.resolve_trading_signer_address = lambda: signer_addr
+        helper_fake.sign_typed_data_with_trading_key = (
+            lambda td, include_0x=False: sign_typed_data(priv_key, td, include_0x=True)
+        )
+        captured = {}
+
+        async def capture_req(method, path, data=None, params=None):
+            if path.endswith("/createOrder"):
+                captured["create"] = data
+                return {"code": "SUCCESS", "data": {"orderId": order_id}}
+            return {"code": "SUCCESS", "data": {}}
+
+        helper_fake.make_authenticated_request = capture_req
+        helper_client = OrderClient(helper_fake)
+        asyncio.run(
+            helper_client.create_order(
+                CreateOrderParams(
+                    contract_id="10000001",
+                    price=price,
+                    size=size,
+                    type=OrderType.LIMIT,
+                    side=OrderSide.BUY,
+                    client_order_id=f"co-{order_id}",
+                ),
+                self.metadata,
+                Decimal(price),
+            )
+        )
+        true_hash = helper_client.get_cached_order(order_id)["order_hash"]
+        create_body = captured["create"]
+        sig_hex = create_body["l2Signature"][2:]
+        order_dict = {
+            "id": order_id,
+            "accountId": str(self.fake.account_id),
+            "contractId": "10000001",
+            "side": "BUY",
+            "type": "LIMIT",
+            "price": price,
+            "size": size,
+            "clientOrderId": f"co-{order_id}",
+            "expireTime": create_body["expireTime"],
+            "l2Nonce": create_body["l2Nonce"],
+            "l2ExpireTime": create_body["l2ExpireTime"],
+            "l2Value": create_body["l2Value"],
+            "l2Size": create_body["l2Size"],
+            "l2LimitFee": create_body["l2LimitFee"],
+            "signer": signer_addr,
+            "l2Signature": {
+                "r": "0x" + sig_hex[:64],
+                "s": "0x" + sig_hex[64:128],
+                "v": "0x" + sig_hex[128:130],
+            },
+            # Spoofed server orderHash must never be trusted.
+            "orderHash": "0x" + "42" * 32,
+        }
+        return order_dict, true_hash, signer_addr
+
+    def test_get_orders_by_id_verifies_order_hash_zero_trust_and_initial_l2(self):
+        secondary_key = "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
+        evil_key = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"
+
+        amended_order, true_hash, secondary_addr = self._build_signed_order_fixture(
+            secondary_key, "4004"
+        )
+        amended_order["initialL2"] = {
+            "l2Value": amended_order["l2Value"],
+            "l2Size": amended_order["l2Size"],
+            "l2LimitFee": amended_order["l2LimitFee"],
+        }
+        amended_order["price"] = "101.50"
+        amended_order["size"] = "2.5"
+        amended_order["l2Value"] = "253.75"
+        amended_order["l2Size"] = "2.5"
+        amended_order["l2LimitFee"] = "1"
+
+        evil_order, _, _ = self._build_signed_order_fixture(evil_key, "4005")
 
         async def fake_request(method, path, data=None, params=None):
             self.fake.calls.append((method, path, data, params))
             if path.endswith("/getOrderById"):
-                return {"code": "SUCCESS", "data": [{"id": "4004", "orderHash": order_hash}]}
+                return {"code": "SUCCESS", "data": [amended_order, evil_order]}
             return {"code": "SUCCESS", "data": {}}
 
         self.fake.make_authenticated_request = fake_request
+        self.client.set_authorized_signers([secondary_addr])
 
-        asyncio.run(self.client.get_orders_by_id(["4004"]))
+        asyncio.run(self.client.get_orders_by_id(["4004", "4005"]))
+
+        # Order 4004: initialL2 + authorized secondary signer -> recovers true creation digest.
         asyncio.run(
             self.client.amend_order(
                 AmendOrderParams(
-                    contract_id="10000001",
                     order_id="4004",
                     price="102.00",
-                    size="1.0",
                     client_request_id="amend-from-read-1",
                     l2_expire_time=1893456000000,
                 ),
                 self.metadata,
             )
         )
-        self.assertEqual(self.fake.calls[-1][2]["l2OrderHash"], order_hash)
+        self.assertEqual(self.fake.calls[-1][2]["l2OrderHash"], true_hash)
+        self.assertEqual(self.fake.calls[-1][2]["size"], "2.5")
+
+        # Order 4005: signed by unauthorized evil_key (even with matching order["signer"]) -> rejected!
+        asyncio.run(
+            self.client.amend_order(
+                AmendOrderParams(
+                    order_id="4005",
+                    price="102.00",
+                    client_request_id="amend-evil-1",
+                    l2_expire_time=1893456000000,
+                ),
+                self.metadata,
+            )
+        )
+        self.assertNotIn("l2OrderHash", self.fake.calls[-1][2])
 
     def test_create_order_caches_local_order_hash_when_response_omits_hash(self):
         async def fake_request(method, path, data=None, params=None):

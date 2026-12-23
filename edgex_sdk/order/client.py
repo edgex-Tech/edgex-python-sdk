@@ -1,7 +1,8 @@
 from collections import OrderedDict
+import re
 import time
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from typing import Dict, Any, List, Union
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from typing import Dict, Any, List, Optional, Sequence, Union
 
 from ..internal.async_client import AsyncClient
 from ..internal.eip712 import (
@@ -12,8 +13,10 @@ from ..internal.eip712 import (
     LIMIT_ORDER_PARAMS_TYPE,
     build_eip712_domain,
     hash_typed_data,
+    join_l2_signature_hex,
     keccak256_bytes,
     parse_bytes32,
+    recover_typed_data_signer,
 )
 from .types import (
     AmendOrderParams,
@@ -134,12 +137,222 @@ def _serialize_open_tpsl(params: Any) -> Dict[str, Any]:
 
 
 ORDER_STATE_CACHE_MAX_SIZE = 10000
+_HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def _ordered_authorized_signers(signers: Sequence[str], hinted_signer: Any) -> List[str]:
+    unique: List[str] = []
+    seen: Dict[str, int] = {}
+    for item in signers or ():
+        addr = str(item or "").strip()
+        if not _HEX_ADDR_RE.match(addr):
+            continue
+        lower = addr.lower()
+        if lower in seen:
+            continue
+        seen[lower] = len(unique)
+        unique.append(addr)
+    hint_lower = str(hinted_signer or "").strip().lower()
+    if not hint_lower or hint_lower not in seen:
+        return unique
+    idx = seen[hint_lower]
+    if idx <= 0:
+        return unique
+    return [unique[idx], *unique[:idx], *unique[idx + 1:]]
+
+
+def _parse_resolution_decimal(raw: Any, fallback_raw: Any = "") -> Optional[Decimal]:
+    for candidate in (raw, fallback_raw):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        try:
+            if text.lower().startswith("0x"):
+                return Decimal(int(text, 16))
+            return Decimal(text)
+        except (ValueError, InvalidOperation):
+            continue
+    return None
+
+
+def _scale_non_neg_exact(raw: Any, resolution: Decimal) -> Optional[int]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if dec < 0:
+        return None
+    scaled = dec * resolution
+    if scaled != scaled.to_integral_value():
+        return None
+    return int(scaled)
+
+
+def resolve_order_hash(
+    order: Dict[str, Any],
+    metadata: Dict[str, Any],
+    account_id: Union[int, str],
+    authorized_signers: Sequence[str],
+) -> str:
+    """Locally recompute and ``ecrecover``-verify the creation ``LimitOrderParams`` digest.
+
+    Never trusts ``order["orderHash"]`` from the server. Supports both unamended
+    orders (``l2Size``/``l2Value``/``l2LimitFee``) and amended orders (``initialL2``),
+    and uses ``order["signer"]`` strictly as an ordering hint among ``authorized_signers``.
+    """
+    if not isinstance(order, dict) or not isinstance(metadata, dict):
+        return ""
+    candidates = _ordered_authorized_signers(authorized_signers, order.get("signer"))
+    if not candidates:
+        return ""
+    try:
+        sig_hex = join_l2_signature_hex(order.get("l2Signature"))
+    except Exception:
+        return ""
+
+    try:
+        contract, quote_coin = Client._resolve_contract_and_quote_coin(
+            metadata, str(order.get("contractId") or "").strip()
+        )
+    except Exception:
+        return ""
+
+    contract_res = _parse_resolution_decimal(
+        contract.get("resolution"), contract.get("starkExResolution")
+    )
+    quote_res = _parse_resolution_decimal(
+        quote_coin.get("resolution"), quote_coin.get("starkExResolution")
+    )
+    if not contract_res or not quote_res:
+        return ""
+
+    nonce_str = str(order.get("l2Nonce") or "").strip()
+    expire_str = str(order.get("expireTime") or "").strip()
+    if not nonce_str.isdigit() or not expire_str.isdigit():
+        return ""
+    expire_ms = int(expire_str)
+    if expire_ms <= 0:
+        return ""
+
+    global_data = metadata.get("global") or {}
+    chain_id = str(global_data.get("nativeChainId") or global_data.get("chainId") or "").strip()
+    verifying_contract = str(global_data.get("contractAddress") or "").strip()
+    if not chain_id or not verifying_contract:
+        return ""
+
+    try:
+        domain = build_eip712_domain("EdgeX", "1", chain_id, verifying_contract)
+    except Exception:
+        return ""
+
+    term_candidates: List[Dict[str, str]] = []
+    initial_l2 = order.get("initialL2")
+    if isinstance(initial_l2, dict):
+        term_candidates.append(
+            {
+                "l2Size": str(initial_l2.get("l2Size") or "").strip(),
+                "l2Value": str(initial_l2.get("l2Value") or "").strip(),
+                "l2LimitFee": str(initial_l2.get("l2LimitFee") or "").strip(),
+            }
+        )
+    term_candidates.append(
+        {
+            "l2Size": str(order.get("l2Size") or "").strip(),
+            "l2Value": str(order.get("l2Value") or "").strip(),
+            "l2LimitFee": str(order.get("l2LimitFee") or "").strip(),
+        }
+    )
+
+    asset_collateral = str(quote_coin.get("coinId") or contract.get("quoteCoinId") or "")
+    is_buying = str(order.get("side") or "").strip().upper() == OrderSide.BUY.value
+    seen_terms = set()
+
+    for terms in term_candidates:
+        l2_size = terms["l2Size"]
+        l2_value = terms["l2Value"]
+        l2_fee = terms["l2LimitFee"] or "0"
+        if not l2_size or not l2_value:
+            continue
+        term_key = f"{l2_size}|{l2_value}|{l2_fee}"
+        if term_key in seen_terms:
+            continue
+        seen_terms.add(term_key)
+
+        amount_synthetic = _scale_non_neg_exact(l2_size, contract_res)
+        amount_collateral = _scale_non_neg_exact(l2_value, quote_res)
+        amount_fee = _scale_non_neg_exact(l2_fee, quote_res)
+        if amount_synthetic is None or amount_collateral is None or amount_fee is None:
+            continue
+
+        for signer in candidates:
+            typed_data = {
+                "types": {
+                    "EIP712Domain": EIP712_DOMAIN_TYPE,
+                    "OrderBase": ORDER_BASE_TYPE,
+                    "LimitOrderParams": LIMIT_ORDER_PARAMS_TYPE,
+                },
+                "primaryType": "LimitOrderParams",
+                "domain": domain,
+                "message": {
+                    "base": {
+                        "nonce": nonce_str,
+                        "signer": signer,
+                        "accountId": str(account_id),
+                        "expirationTimestamp": str(expire_ms // 1000),
+                    },
+                    "amountSynthetic": str(amount_synthetic),
+                    "amountCollateral": str(amount_collateral),
+                    "amountFee": str(amount_fee),
+                    "assetIdSynthetic": str(contract.get("contractId") or ""),
+                    "assetIdCollateral": asset_collateral,
+                    "isBuyingSynthetic": is_buying,
+                    "parentOrderHash": b"\x00" * 32,
+                    "subOrderIndex": "0",
+                },
+            }
+            try:
+                recovered, digest_hex = recover_typed_data_signer(typed_data, sig_hex)
+            except Exception:
+                continue
+            if recovered.lower() == signer.lower():
+                return digest_hex
+
+    return ""
 
 
 class Client:
     def __init__(self, async_client: AsyncClient):
         self.async_client = async_client
-        self._order_cache: "OrderedDict[str, Dict[str, str]]" = OrderedDict()
+        self._order_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._authorized_signers: List[str] = []
+
+    def set_authorized_signers(self, signers: Sequence[str]) -> None:
+        """Configure additional authorized EVM signer addresses for zero-trust ``orderHash`` verification."""
+        self._authorized_signers = [
+            str(s).strip() for s in (signers or ()) if str(s or "").strip()
+        ]
+
+    def _authorized_signer_candidates(self) -> List[str]:
+        candidates: List[str] = []
+        if hasattr(self.async_client, "resolve_trading_signer_address"):
+            try:
+                addr = self.async_client.resolve_trading_signer_address()
+                if addr:
+                    candidates.append(str(addr).strip())
+            except Exception:
+                pass
+        if hasattr(self.async_client, "resolve_wallet_address"):
+            try:
+                waddr = self.async_client.resolve_wallet_address()
+                if waddr:
+                    candidates.append(str(waddr).strip())
+            except Exception:
+                pass
+        candidates.extend(self._authorized_signers)
+        return candidates
 
     def _cache_order_state(
         self,
@@ -151,6 +364,7 @@ class Client:
         price: Any = "",
         size: Any = "",
         order_hash: Any = "",
+        raw_order: Optional[Dict[str, Any]] = None,
         clear_price: bool = False,
     ) -> None:
         """Record known order metadata in a bounded local LRU cache."""
@@ -169,6 +383,8 @@ class Client:
         for key, value in updates.items():
             if value:
                 entry[key] = value
+        if isinstance(raw_order, dict):
+            entry["raw_order"] = dict(raw_order)
         if clear_price:
             entry["price"] = ""
         if not any(entry.values()):
@@ -187,13 +403,43 @@ class Client:
         if not entry:
             return {}
         self._order_cache.move_to_end(oid)
-        return dict(entry)
+        return {k: v for k, v in entry.items() if k != "raw_order" and isinstance(v, str)}
+
+    def has_raw_order(self, order_id: Any) -> bool:
+        """Report whether a queried ``Order`` payload is cached for zero-trust hash verification."""
+        oid = str(order_id or "").strip()
+        entry = self._order_cache.get(oid) if oid else None
+        return bool(entry and isinstance(entry.get("raw_order"), dict))
+
+    def _resolve_cached_order_hash(self, order_id: Any, metadata: Dict[str, Any]) -> str:
+        oid = str(order_id or "").strip()
+        if not oid:
+            return ""
+        entry = self._order_cache.get(oid)
+        if not entry:
+            return ""
+        cached_hash = str(entry.get("order_hash") or "").strip()
+        if cached_hash:
+            return cached_hash
+        raw_order = entry.get("raw_order")
+        if not isinstance(raw_order, dict):
+            return ""
+        verified = resolve_order_hash(
+            order=raw_order,
+            metadata=metadata,
+            account_id=self.async_client.get_account_id(),
+            authorized_signers=self._authorized_signer_candidates(),
+        )
+        if verified:
+            self._cache_order_state(oid, order_hash=verified)
+        return verified
 
     def _cache_orders_from_list(self, orders: Any) -> None:
         if not isinstance(orders, list):
             return
         for item in orders:
             if isinstance(item, dict):
+                # Never trust server-returned item["orderHash"]; keep raw_order for zero-trust ecrecover verification.
                 self._cache_order_state(
                     item.get("id"),
                     contract_id=item.get("contractId"),
@@ -201,7 +447,7 @@ class Client:
                     order_type=item.get("type"),
                     price=item.get("price"),
                     size=item.get("size"),
-                    order_hash=item.get("orderHash"),
+                    raw_order=item,
                 )
 
     async def create_order(self, params: CreateOrderParams, metadata: Dict[str, Any], l2_price: Decimal) -> Dict[str, Any]:
@@ -337,7 +583,7 @@ class Client:
             data = resp.get("data")
             if isinstance(data, dict):
                 order_id = data.get("orderId")
-                order_hash = (data.get("orderHash") or "").strip() or local_order_hash
+                # Always cache the locally computed EIP-712 digest (zero-trust; never let server response override it).
                 self._cache_order_state(
                     order_id,
                     contract_id=params.contract_id,
@@ -345,7 +591,7 @@ class Client:
                     order_type=params.type,
                     price=price,
                     size=params.size,
-                    order_hash=order_hash,
+                    order_hash=local_order_hash,
                 )
         return resp
 
@@ -455,7 +701,7 @@ class Client:
         order_expire_window = 30 * 24 * 60 * 60 * 1000
         l2_expire_time = params.l2_expire_time or (now_millis + order_expire_window)
 
-        l2_order_hash = (params.l2_order_hash or "").strip() or cached.get("order_hash", "")
+        l2_order_hash = (params.l2_order_hash or "").strip() or self._resolve_cached_order_hash(params.order_id, metadata)
 
         l2_signature = self._build_amendment_signature(
             metadata=metadata,
@@ -560,7 +806,7 @@ class Client:
         now_millis = int(time.time() * 1000)
         order_expire_window = 30 * 24 * 60 * 60 * 1000
         l2_expire_time = params.l2_expire_time or (now_millis + order_expire_window)
-        l2_order_hash = (params.l2_order_hash or "").strip() or cached.get("order_hash", "")
+        l2_order_hash = (params.l2_order_hash or "").strip() or self._resolve_cached_order_hash(params.order_id, metadata)
 
         l2_signature = self._build_amendment_signature(
             metadata=metadata,

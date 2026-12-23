@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional, Sequence, Union
 from decimal import Decimal, ROUND_CEILING
 
 from .internal.async_client import AsyncClient
@@ -39,6 +39,7 @@ class Client:
         wallet_private_key: str = "",
         trading_address: str = "",
         wallet_address: str = "",
+        authorized_signers: Optional[Sequence[str]] = None,
         auth_header_key: str = DEFAULT_HEADER_KEY,
         timeout: float = 30.0,
     ):
@@ -60,6 +61,8 @@ class Client:
         self.metadata = MetadataClient(self.async_client)
         self.account = AccountClient(self.async_client)
         self.order = OrderClient(self.async_client)
+        if authorized_signers:
+            self.set_authorized_signers(authorized_signers)
         self.quote = QuoteClient(self.async_client)
         self.funding = FundingClient(self.async_client)
         self.transfer = TransferClient(self.async_client)
@@ -175,6 +178,11 @@ class Client:
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
         return await self.order.cancel_order(params)
 
+    def set_authorized_signers(self, signers: Sequence[str]) -> None:
+        """Configure additional authorized EVM signer addresses for zero-trust ``orderHash`` verification."""
+        if hasattr(self.order, "set_authorized_signers"):
+            self.order.set_authorized_signers(signers)
+
     async def _ensure_order_context(
         self,
         order_id: str,
@@ -183,6 +191,7 @@ class Client:
         need_side: bool = False,
         need_price: bool = False,
         need_size: bool = False,
+        need_hash: bool = False,
     ) -> Dict[str, str]:
         """Return cached order fields, fetching ``getOrderById`` once only if required fields are missing."""
         cached = self.order.get_cached_order(order_id) if hasattr(self.order, "get_cached_order") else {}
@@ -192,6 +201,14 @@ class Client:
                 return True
             if need_side and not state.get("side"):
                 return True
+            if need_hash and not state.get("order_hash"):
+                has_raw = (
+                    self.order.has_raw_order(order_id)
+                    if hasattr(self.order, "has_raw_order")
+                    else False
+                )
+                if not has_raw:
+                    return True
             # Only fetch price/size if the order is unknown or known to be a LIMIT order.
             order_type = state.get("order_type", "")
             if order_type in ("", OrderType.LIMIT.value):
@@ -248,14 +265,16 @@ class Client:
         need_contract = not (params.contract_id or "").strip()
         need_price = not is_conditional and not (params.price or "").strip()
         need_size = not is_conditional and not (params.size or "").strip()
+        need_hash = not (params.l2_order_hash or "").strip()
 
         resolved = params
-        if need_contract or need_price or need_size:
+        if need_contract or need_price or need_size or need_hash:
             cached = await self._ensure_order_context(
                 params.order_id,
                 need_contract=need_contract,
                 need_price=need_price,
                 need_size=need_size,
+                need_hash=need_hash,
             )
             contract_id = (params.contract_id or "").strip() or cached.get("contract_id", "")
             price = (params.price or "").strip()
@@ -373,16 +392,18 @@ class Client:
         has_bound = bool((chase_params.l2_price_bound or "").strip())
         need_contract = not (chase_params.contract_id or "").strip()
         need_side = not has_bound and not chase_params.side
+        need_hash = not (chase_params.l2_order_hash or "").strip()
 
         resolved_contract_id = (chase_params.contract_id or "").strip()
         resolved_side = chase_params.side
         resolved_best_price = (chase_params.best_price or "").strip()
 
-        if need_contract or need_side:
+        if need_contract or need_side or need_hash:
             cached = await self._ensure_order_context(
                 chase_params.order_id,
                 need_contract=need_contract,
                 need_side=need_side,
+                need_hash=need_hash,
             )
             if not resolved_contract_id:
                 resolved_contract_id = cached.get("contract_id", "")
