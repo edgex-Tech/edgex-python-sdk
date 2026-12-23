@@ -1,15 +1,24 @@
 import time
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
 
 from ..internal.async_client import AsyncClient
 from ..internal.eip712 import EIP712_DOMAIN_TYPE, SET_MARGIN_MODE_PARAMS_TYPE, build_eip712_domain
+from ..order.types import (
+    FillType,
+    PositionSide,
+    _coerce_enum,
+    _coerce_position_side_list,
+    _serialize_position_side_list,
+)
+from .types import PositionMode
 
 
 class GetPositionTransactionPageParams:
     def __init__(self, size: str = "", offset_data: str = "", filter_coin_id_list: List[str] = None,
                  filter_contract_id_list: List[str] = None, filter_type_list: List[str] = None,
                  filter_start_created_time_inclusive: int = 0, filter_end_created_time_exclusive: int = 0,
-                 filter_close_only: Optional[bool] = None, filter_open_only: Optional[bool] = None):
+                 filter_close_only: Optional[bool] = None, filter_open_only: Optional[bool] = None,
+                 filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None):
         self.size = size
         self.offset_data = offset_data
         self.filter_coin_id_list = filter_coin_id_list or []
@@ -19,18 +28,21 @@ class GetPositionTransactionPageParams:
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
         self.filter_close_only = filter_close_only
         self.filter_open_only = filter_open_only
+        self.filter_position_side_list = _coerce_position_side_list(filter_position_side_list)
 
 
 class GetCollateralTransactionPageParams:
     def __init__(self, size: str = "", offset_data: str = "", filter_coin_id_list: List[str] = None,
                  filter_type_list: List[str] = None, filter_start_created_time_inclusive: int = 0,
-                 filter_end_created_time_exclusive: int = 0):
+                 filter_end_created_time_exclusive: int = 0,
+                 filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None):
         self.size = size
         self.offset_data = offset_data
         self.filter_coin_id_list = filter_coin_id_list or []
         self.filter_type_list = filter_type_list or []
         self.filter_start_created_time_inclusive = filter_start_created_time_inclusive
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
+        self.filter_position_side_list = _coerce_position_side_list(filter_position_side_list)
 
 
 class GetPositionOrdersParams:
@@ -45,7 +57,8 @@ class GetPositionOrdersParams:
 class GetPositionTermPageParams:
     def __init__(self, size: str = "", offset_data: str = "", filter_coin_id_list: List[str] = None,
                  filter_contract_id_list: List[str] = None, filter_is_long_position: Optional[bool] = None,
-                 filter_start_created_time_inclusive: int = 0, filter_end_created_time_exclusive: int = 0):
+                 filter_start_created_time_inclusive: int = 0, filter_end_created_time_exclusive: int = 0,
+                 filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None):
         self.size = size
         self.offset_data = offset_data
         self.filter_coin_id_list = filter_coin_id_list or []
@@ -53,6 +66,7 @@ class GetPositionTermPageParams:
         self.filter_is_long_position = filter_is_long_position
         self.filter_start_created_time_inclusive = filter_start_created_time_inclusive
         self.filter_end_created_time_exclusive = filter_end_created_time_exclusive
+        self.filter_position_side_list = _coerce_position_side_list(filter_position_side_list)
 
 
 class GetAccountAssetSnapshotPageParams:
@@ -101,6 +115,26 @@ class Client:
         params = {"accountId": str(self.async_client.get_account_id())}
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getAccountById", params=params)
 
+    async def get_position_mode(self) -> Dict[str, Any]:
+        params = {"accountId": str(self.async_client.get_account_id())}
+        return await self.async_client.make_authenticated_request(
+            method="GET",
+            path="/api/v2/private/account/getPositionMode",
+            params=params,
+        )
+
+    async def set_position_mode(self, position_mode: Union[PositionMode, str]) -> Dict[str, Any]:
+        mode = _coerce_enum(position_mode, PositionMode, "position mode")
+        data = {
+            "accountId": str(self.async_client.get_account_id()),
+            "positionMode": mode.value,
+        }
+        return await self.async_client.make_authenticated_request(
+            method="POST",
+            path="/api/v2/private/account/setPositionMode",
+            data=data,
+        )
+
     async def get_position_transaction_page(self, params: GetPositionTransactionPageParams) -> Dict[str, Any]:
         query_params = {"accountId": str(self.async_client.get_account_id())}
         if params.size:
@@ -121,6 +155,10 @@ class Client:
             query_params["filterCloseOnly"] = str(params.filter_close_only).lower()
         if params.filter_open_only is not None:
             query_params["filterOpenOnly"] = str(params.filter_open_only).lower()
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getPositionTransactionPage", params=query_params)
 
     async def get_collateral_transaction_page(self, params: GetCollateralTransactionPageParams) -> Dict[str, Any]:
@@ -137,6 +175,10 @@ class Client:
             query_params["filterStartCreatedTimeInclusive"] = str(params.filter_start_created_time_inclusive)
         if params.filter_end_created_time_exclusive > 0:
             query_params["filterEndCreatedTimeExclusive"] = str(params.filter_end_created_time_exclusive)
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getCollateralTransactionPage", params=query_params)
 
     async def get_account_deleverage_light(self) -> Dict[str, Any]:
@@ -207,11 +249,19 @@ class Client:
         }
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getPositionOrders", params=query_params)
 
-    async def get_position_by_contract_id(self, contract_id_list: List[str]) -> Dict[str, Any]:
+    async def get_position_by_contract_id(
+        self,
+        contract_id_list: List[str],
+        filter_position_side_list: Optional[List[Union[PositionSide, str]]] = None,
+    ) -> Dict[str, Any]:
         query_params = {
             "accountId": str(self.async_client.get_account_id()),
             "contractIdList": ",".join(contract_id_list),
         }
+        if filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(filter_position_side_list)
+            )
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getPositionByContractId", params=query_params)
 
     async def get_position_term_page(self, params: GetPositionTermPageParams) -> Dict[str, Any]:
@@ -230,6 +280,10 @@ class Client:
             query_params["filterStartCreatedTimeInclusive"] = str(params.filter_start_created_time_inclusive)
         if params.filter_end_created_time_exclusive > 0:
             query_params["filterEndCreatedTimeExclusive"] = str(params.filter_end_created_time_exclusive)
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
         return await self.async_client.make_authenticated_request(method="GET", path="/api/v2/private/account/getPositionTermPage", params=query_params)
 
     async def get_collateral_by_coin_id(self, coin_id_list: List[str] = None) -> Dict[str, Any]:

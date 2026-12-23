@@ -1,6 +1,6 @@
 import time
 from decimal import Decimal
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Union
 
 from ..internal.async_client import AsyncClient
 from ..internal.eip712 import (
@@ -18,6 +18,9 @@ from .types import (
     TimeInForce,
     OrderType,
     OrderSide,
+    PositionSide,
+    _coerce_optional_position_side,
+    _serialize_position_side_list,
 )
 
 
@@ -183,6 +186,9 @@ class Client:
             "extraType": params.extra_type,
             "extraDataJson": params.extra_data_json,
         }
+        position_side = _coerce_optional_position_side(params.position_side)
+        if position_side is not None:
+            body["positionSide"] = position_side.value
 
         return await self.async_client.make_authenticated_request(
             method="POST",
@@ -191,6 +197,16 @@ class Client:
         )
 
     async def cancel_order(self, params: CancelOrderParams) -> Dict[str, Any]:
+        """Cancel a single order (by ``order_id`` or ``client_order_id``) or batch-cancel active
+        orders via ``POST /api/v2/private/order/cancelAllOrder`` (by ``contract_id`` and/or
+        ``filter_position_side_list``).
+
+        Warning:
+            Passing ``filter_position_side_list`` without ``contract_id`` cancels active orders
+            matching those ``positionSide`` values across **ALL contracts** in the account. Pass
+            ``contract_id`` alongside ``filter_position_side_list`` to scope cancellation to one
+            contract.
+        """
         account_id = str(self.async_client.get_account_id())
 
         if params.order_id:
@@ -199,11 +215,19 @@ class Client:
         elif params.client_order_id:
             path = "/api/v2/private/order/cancelOrderByClientOrderId"
             request_data = {"accountId": account_id, "clientOrderIdList": [params.client_order_id]}
-        elif params.contract_id:
+        elif params.contract_id or params.filter_position_side_list:
             path = "/api/v2/private/order/cancelAllOrder"
-            request_data = {"accountId": account_id, "filterContractIdList": [params.contract_id]}
+            request_data: Dict[str, Any] = {"accountId": account_id}
+            if params.contract_id:
+                request_data["filterContractIdList"] = [params.contract_id]
+            if params.filter_position_side_list:
+                request_data["filterPositionSideList"] = _serialize_position_side_list(
+                    params.filter_position_side_list
+                )
         else:
-            raise ValueError("must provide either order_id, client_order_id, or contract_id")
+            raise ValueError(
+                "must provide either order_id, client_order_id, contract_id, or filter_position_side_list"
+            )
 
         return await self.async_client.make_authenticated_request(method="POST", path=path, data=request_data)
 
@@ -248,6 +272,10 @@ class Client:
             query_params["filterStartCreatedTimeInclusive"] = str(params.filter_start_created_time_inclusive)
         if params.filter_end_created_time_exclusive > 0:
             query_params["filterEndCreatedTimeExclusive"] = str(params.filter_end_created_time_exclusive)
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
 
         return await self.async_client.make_authenticated_request(
             method="GET",
@@ -283,6 +311,10 @@ class Client:
             query_params["filterStartCreatedTimeInclusive"] = str(params.filter_start_created_time_inclusive)
         if params.filter_end_created_time_exclusive > 0:
             query_params["filterEndCreatedTimeExclusive"] = str(params.filter_end_created_time_exclusive)
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
 
         return await self.async_client.make_authenticated_request(
             method="GET",
@@ -319,6 +351,10 @@ class Client:
             query_params["filterEndCreatedTimeExclusive"] = params.filter_end_created_time_exclusive
         if params.filter_order_id_list:
             query_params["filterOrderIdList"] = ",".join(params.filter_order_id_list)
+        if params.filter_position_side_list:
+            query_params["filterPositionSideList"] = ",".join(
+                _serialize_position_side_list(params.filter_position_side_list)
+            )
 
         return await self.async_client.make_authenticated_request(
             method="GET",
@@ -342,12 +378,20 @@ class Client:
         return await self.async_client.make_authenticated_request(
             method="GET", path="/api/v2/private/order/getOrderByClientOrderId", params=query_params)
 
-    async def get_max_order_size(self, contract_id: str, price: float) -> Dict[str, Any]:
+    async def get_max_order_size(
+        self,
+        contract_id: str,
+        price: float,
+        position_side: Optional[Union[PositionSide, str]] = None,
+    ) -> Dict[str, Any]:
         data = {
             "accountId": str(self.async_client.get_account_id()),
             "contractId": contract_id,
             "price": str(price),
         }
+        resolved_side = _coerce_optional_position_side(position_side)
+        if resolved_side is not None:
+            data["positionSide"] = resolved_side.value
         return await self.async_client.make_authenticated_request(
             method="POST",
             path="/api/v2/private/order/getMaxCreateOrderSize",

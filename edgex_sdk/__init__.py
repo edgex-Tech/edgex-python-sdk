@@ -10,6 +10,8 @@ from .order.types import (
     OrderSide,
     TimeInForce,
     TriggerPriceType,
+    PositionSide,
+    FillType,
 )
 from .transfer.client import (
     CreateTransferOutParams,
@@ -27,6 +29,7 @@ from .unified_asset.client import (
     resolve_withdraw_profile,
 )
 from .cctp.client import CCTPBridgeClient
+from .account.types import PositionMode
 from .account.client import (
     GetPositionTransactionPageParams,
     GetCollateralTransactionPageParams,
@@ -46,6 +49,9 @@ from .quote.client import (
 )
 
 
+__version__ = "2.1.0"
+
+
 def __getattr__(name):
     if name == "WebSocketManager":
         from .ws.manager import Manager as WebSocketManager
@@ -55,6 +61,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "__version__",
     "Client",
     "CreateOrderParams",
     "CancelOrderParams",
@@ -66,6 +73,9 @@ __all__ = [
     "OrderSide",
     "TimeInForce",
     "TriggerPriceType",
+    "PositionMode",
+    "PositionSide",
+    "FillType",
     "CreateTransferOutParams",
     "TransferReason",
     "GetTransferOutByIdParams",
