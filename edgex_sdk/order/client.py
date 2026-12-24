@@ -344,9 +344,9 @@ class Client:
                     candidates.append(str(addr).strip())
             except Exception:
                 pass
-        if hasattr(self.async_client, "resolve_wallet_address"):
+        if hasattr(self.async_client, "resolve_wallet_signer_address"):
             try:
-                waddr = self.async_client.resolve_wallet_address()
+                waddr = self.async_client.resolve_wallet_signer_address()
                 if waddr:
                     candidates.append(str(waddr).strip())
             except Exception:
