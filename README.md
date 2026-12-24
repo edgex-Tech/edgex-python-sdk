@@ -495,12 +495,14 @@ print(f"Size amend result: {size_res}")
 chase_res = await client.chase_order(order_id)
 print(f"Chase result: {chase_res}")
 
-# Latency-sensitive single-RTT alternative (zero extra lookups):
+# Latency-sensitive single-RTT alternative (zero extra lookups). l2_order_hash is only
+# needed when this client did not create the order and has not verified its hash yet:
 # chase_res = await client.chase_order(
 #     ChaseOrderParams(
 #         contract_id=contract_id,
 #         order_id=order_id,
 #         l2_price_bound="2500.00",
+#         l2_order_hash="0x...",
 #     )
 # )
 
@@ -517,6 +519,26 @@ await client.cancel_order(CancelOrderParams(order_id=order_id))
 ```
 
 See [examples/amend_and_chase_order.py](examples/amend_and_chase_order.py) for a complete runnable script.
+
+#### Orders created outside this client
+
+An amendment or chase signs the order's creation `orderHash`. For orders created by the same client instance, the hash is already cached. For any other order (created on the web, in the app, with another API key, or before a restart), the SDK recomputes the hash from the queried order and accepts it only if the order's signature recovers to an authorized signer. It never uses the `orderHash` returned by the server.
+
+By default, only the client's own trading signer and wallet address (when configured) are authorized. If your orders may be signed by other keys of the account, list their addresses:
+
+```python
+client = Client(
+    # ... other parameters ...
+    authorized_signers=["0xYourOtherSignerAddress"],
+)
+
+# Or update the list later:
+client.set_authorized_signers(["0xYourOtherSignerAddress"])
+```
+
+- List only addresses you know belong to your account. Do not copy them from an order's `signer` field.
+- If the hash cannot be verified, the SDK does not raise an error: it signs the amendment in the legacy format, without `orderHash`.
+- When the client has neither the hash nor an earlier query result for the order, and `l2_order_hash` is omitted, the SDK first makes one `getOrderById` request, even if all other parameters are given. Pass `l2_order_hash` to avoid it.
 
 ### Contract IDs
 
