@@ -17,6 +17,25 @@ cd edgex-python-sdk
 pip install -e .
 ```
 
+## Check the CCTP fast transfer fee without a wallet
+
+This example estimates the fee for moving 100 USDC from Edge Mainnet to Ethereum
+Mainnet. It only reads Circle's public fee schedule. You can skip the environment
+variables below and the optional `bridge` dependencies.
+
+```python
+import asyncio
+from decimal import Decimal
+
+from edgex_sdk.cctp import CCTPBridgeClient
+
+amount_raw = 100_000_000  # 100 USDC
+fee_raw = asyncio.run(CCTPBridgeClient().quote_fast_fee(amount_raw))
+print(f"CCTP fast transfer fee: {Decimal(fee_raw) / 1_000_000:.6f} USDC")
+```
+
+Both amounts use millionths of a USDC. The estimate excludes network gas.
+
 ## Environment Variables
 
 The examples use the following environment variables:
