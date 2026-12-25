@@ -6,6 +6,7 @@ import unittest
 
 from edgex_sdk.internal.async_client import AsyncClient
 from edgex_sdk.internal.eip712 import build_eip712_domain
+from edgex_sdk.order.client import Client as OrderClient
 
 
 class TestAsyncClient(unittest.TestCase):
@@ -62,6 +63,18 @@ class TestAsyncClient(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             client.sign_typed_data_with_trading_key(self.typed_data)
+
+    def test_wallet_address_is_an_authorized_order_signer(self):
+        # Uses the real AsyncClient: a fake one would hide a wrong resolver name.
+        trading = self.client.resolve_trading_signer_address()
+        wallet = "0x" + "ab" * 20
+        self.client.wallet_address = wallet
+        self.assertEqual(
+            OrderClient(self.client)._authorized_signer_candidates(), [trading, wallet]
+        )
+
+        self.client.wallet_address = ""
+        self.assertEqual(OrderClient(self.client)._authorized_signer_candidates(), [trading])
 
 
 if __name__ == "__main__":

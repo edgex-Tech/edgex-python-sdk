@@ -72,6 +72,21 @@ To run the example:
 python advanced_usage.py
 ```
 
+### Amend and Chase Orders
+
+The `amend_and_chase_order.py` example demonstrates order amendment and chase flows:
+
+- Creating a resting limit order (with automatic local `orderHash` caching)
+- Amending price and size in place with `amend_limit_order`
+- Chasing an order to the best quote with automatic tick-aligned `l2_price_bound` calculation
+- Querying amendment records via `get_order_amendment_by_client_order_id`
+
+To run the example:
+
+```bash
+python amend_and_chase_order.py
+```
+
 ### Market Maker Withdraw + CCTP Bridge
 
 The `mm_withdraw_bridge.py` example uses the current unified-asset withdrawal flow:

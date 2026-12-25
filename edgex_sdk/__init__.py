@@ -1,5 +1,7 @@
 from .client import Client
 from .order.types import (
+    AmendOrderParams,
+    ChaseOrderParams,
     CreateOrderParams,
     CancelOrderParams,
     GetActiveOrderParams,
@@ -11,6 +13,7 @@ from .order.types import (
     TimeInForce,
     TriggerPriceType,
 )
+from .order.client import calculate_chase_price_bound
 from .transfer.client import (
     CreateTransferOutParams,
     TransferReason,
@@ -56,6 +59,9 @@ def __getattr__(name):
 
 __all__ = [
     "Client",
+    "AmendOrderParams",
+    "ChaseOrderParams",
+    "calculate_chase_price_bound",
     "CreateOrderParams",
     "CancelOrderParams",
     "GetActiveOrderParams",
